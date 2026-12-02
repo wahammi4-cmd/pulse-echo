@@ -11,7 +11,7 @@ import time
 import types
 import unittest
 from pathlib import Path
-from unittest.mock import Mock, patch
+from unittest.mock import MagicMock, Mock, patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 from identity import Identity
@@ -91,6 +91,9 @@ class MatchProtocolTests(unittest.IsolatedAsyncioTestCase):
         owner = self
 
         class Audio:
+            name = "Test remote speakers"
+            family = "steam"
+
             def __enter__(self):
                 return self
 
@@ -163,6 +166,52 @@ class MatchProtocolTests(unittest.IsolatedAsyncioTestCase):
         self.child.assert_not_called()
         self.input.assert_not_called()
         self.audio.assert_not_called()
+
+    async def test_failed_audio_setup_restores_before_error(self):
+        source = MagicMock()
+        source.__enter__.side_effect = RuntimeError("Remote playback unavailable")
+        self.audio.side_effect = None
+        self.audio.return_value = source
+        reader, channel = await self.connect()
+        await channel.json({"op":"start", "token":self.token, "profile":"desktop"})
+        reply = await self.message(reader)
+        self.assertEqual((reply["op"], reply["message"]), ("error", "Remote playback unavailable"))
+        source.__exit__.assert_called_once()
+        self.input.assert_not_called()
+        self.assertTrue(self.waiting.is_set())
+
+    async def test_lost_audio_route_ends_stream_after_sent_pcm(self):
+        source = MagicMock()
+        source.name = "Test remote speakers"
+        source.family = "steam"
+        source.padded_frames = source.dropped_frames = 0
+        frame = b"\x01\x00" * 1920
+        def first_read():
+            time.sleep(1.02)
+            source.read.side_effect = RuntimeError("Remote endpoint disconnected")
+            return frame
+        source.read.side_effect = first_read
+        meter_samples = []
+        self.server.audio_meter = meter_samples.append
+        self.audio.side_effect = None
+        self.audio.return_value = source
+        reader, channel = await self.connect()
+        await channel.json({"op":"start", "token":self.token, "profile":"desktop"})
+        ready = await self.message(reader)
+        self.assertEqual((ready["audio_endpoint"], ready["audio_rate"], ready["audio_channels"]),
+                         (source.name, 48000, 2))
+        kind, size = transport.HEADER.unpack(await asyncio.wait_for(reader.readexactly(5), 3))
+        self.assertEqual((kind, size), (b"A", len(frame)))
+        self.assertEqual(await reader.readexactly(size), frame)
+        self.assertEqual((await self.message(reader))["message"], "Remote endpoint disconnected")
+        self.assertEqual(await asyncio.wait_for(reader.read(), 3), b"")
+        self.assertEqual(len(meter_samples), 1)
+        sample = meter_samples[0]
+        self.assertEqual((sample["packets"], sample["pcm_bytes"], sample["peak_s16"]), (1, 3840, 1))
+        self.assertEqual((sample["padded_frames"], sample["dropped_frames"]), (0, 0))
+        self.assertGreaterEqual(sample["lock_wait_max_ms"], 0)
+        source.__exit__.assert_called_once()
+        self.assertTrue(self.input_closed.is_set())
 
     async def test_match_rejects_invalid_or_inexact_modes_before_input(self):
         reader, ch = await self.connect()

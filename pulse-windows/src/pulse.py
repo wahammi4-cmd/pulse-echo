@@ -53,17 +53,17 @@ def current_session():
 
 
 class Window:
-    def __init__(self, root, identity, address, minimized):
+    def __init__(self, root, identity, address, minimized, audio_meter=None):
         self.root, self.identity, self.address = root, identity, address
         self.events = queue.SimpleQueue()
         self.loop = asyncio.new_event_loop()
-        self.server = Server(identity, address, lambda kind, text: self.events.put((kind, text)))
+        self.server = Server(identity, address, lambda kind, text: self.events.put((kind, text)), audio_meter=audio_meter)
         self.running = False
         self.closing = False
         self.root.title(TITLE)
         root.configure(bg=BG)
-        root.geometry("590x585")
-        root.minsize(530, 560)
+        root.geometry("590x615")
+        root.minsize(530, 590)
         icon = Path(getattr(sys, "_MEIPASS", Path(__file__).parent)) / "pulse.ico"
         if icon.is_file():
             root.iconbitmap(str(icon))
@@ -84,10 +84,12 @@ class Window:
             tk.Label(line, text=caption, bg=PANEL, fg=SOFT, font=("Segoe UI", 10)).pack(side="left")
             tk.Label(line, textvariable=value, bg=PANEL, fg=TEXT, font=("Segoe UI Semibold", 10)).pack(side="right")
         self.capture = tk.StringVar(value="Idle")
+        self.desktop_audio = tk.StringVar(value="Idle")
         self.mic = tk.StringVar(value="Off")
         self.device = tk.StringVar(value="—")
         row("Pulse address", tk.StringVar(value=f"{address} · TCP {PORT}"))
         row("Display", self.capture)
+        row("PC audio to Echo", self.desktop_audio)
         row("Echo microphone", self.mic)
         row("Paired devices", self.device)
         controls = tk.Frame(layout, bg=BG)
@@ -189,6 +191,8 @@ class Window:
                 self.notice.set(text)
             elif kind == "capture":
                 self.capture.set(text)
+            elif kind == "desktop_audio":
+                self.desktop_audio.set(text)
             elif kind == "mic":
                 self.mic.set(text)
         pin, seconds = self.identity.pin_state()
@@ -225,6 +229,8 @@ def main():
     parser.add_argument("--export-host", metavar="FILE")
     parser.add_argument("--bind-ip", metavar="IPv4", help="Local IPv4 address on a private or domain network")
     parser.add_argument("--minimized", action="store_true")
+    parser.add_argument("--audio-meter", type=Path, metavar="NEW_FILE",
+                        help="Write the latest desktop audio packet count, byte count and peak; creates a new JSON file")
     args = parser.parse_args()
     if args.export_host:
         address = lan_address(args.bind_ip)
@@ -242,7 +248,15 @@ def main():
         ctypes.windll.user32.SetProcessDpiAwarenessContext(ctypes.c_void_p(-4))
         root = tk.Tk()
         try:
-            Window(root, Identity(), lan_address(args.bind_ip), args.minimized)
+            meter = None
+            if args.audio_meter is not None:
+                args.audio_meter.touch(exist_ok=False)
+                def meter(sample):
+                    if not args.audio_meter.is_file():
+                        return False
+                    atomic_write(args.audio_meter, json.dumps(sample).encode("utf-8"))
+                    return True
+            Window(root, Identity(), lan_address(args.bind_ip), args.minimized, meter)
         except Exception as exc:
             root.withdraw()
             messagebox.showerror("Pulse", str(exc), parent=root)

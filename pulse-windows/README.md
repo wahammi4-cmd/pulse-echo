@@ -12,8 +12,8 @@ Pulse streams the signed-in Windows desktop to Echo on a Mac over the local netw
    .\Install.ps1
    ```
 
-   The build compiles `src/PulseDisplay.cpp` and produces `dist/Pulse.exe`. The installer places Pulse in `%LOCALAPPDATA%\Programs\Pulse-Native` and adds **Start → Pulse and Echo → Pulse**. To update, end the stream, quit Pulse and run both commands again. Existing pairings survive an update.
-3. Install the NVIDIA driver and FFmpeg with `ddagrab` and `h264_nvenc`. The virtual display enables the Retina, 4K and **Match my Mac** profiles. A virtual audio cable routes the Mac microphone to Windows apps. [GPU, display and audio setup](monitor/README.md)
+   The build compiles the native display and audio helpers from `src/PulseDisplay.cpp` and `src/PulseAudio.cpp` and bundles them in `dist/Pulse.exe`. The installer places Pulse in `%LOCALAPPDATA%\Programs\Pulse-Native` and adds **Start → Pulse and Echo → Pulse**. To update, end the stream, quit Pulse and run both commands again. Existing pairings survive an update.
+3. Install the NVIDIA driver and FFmpeg with `ddagrab` and `h264_nvenc`. The virtual display enables the Retina, 4K and **Match my Mac** profiles. Desktop audio needs **Steam Streaming Speakers** or **VB-CABLE** on Windows. Using the Mac microphone at the same time requires a separate virtual cable. [GPU, display and audio setup](monitor/README.md)
 4. Put both devices on the same trusted LAN. Pulse listens on an IPv4 address with a Windows **Private** or **Domain** network profile. To allow the installed executable through Windows Firewall, run `.\Allow-LAN.ps1` in an elevated PowerShell window. If you elevate as another user or installed elsewhere, pass `-Program` and the full path to the installed `Pulse.exe`. The rule covers that executable, TCP port **48770** and the local subnet.
 
 ## Pair a Mac
@@ -30,8 +30,9 @@ With multiple network interfaces, launch Pulse with `--bind-ip` and the IPv4 add
 - Move a window while the Echo overlay is visible (**Control + Option + I**). Check the decoded dimensions and **Display**, the number of frames presented per second on the Mac.
 - To measure input delay, run the Windows latency chart and choose **Measure input latency…** in Echo. The test times how long a test keystroke takes to produce a visible change on the Mac. [Echo test instructions](../echo-macos/README.md#measure-input-latency) · [Windows latency chart](tests/LatencyChart.cpp)
 - Enable clipboard sharing in Echo. Use **⌘C** to copy text from Notepad and paste it on the Mac. Copy a different phrase on the Mac and paste it in Windows with **⌘V**.
-- Enable the microphone in Echo. Select **CABLE Output** or **Hi-Fi Cable Output** in the Windows recording app and make a short test recording.
-- After building, run the first-run identity and pairing tests from `pulse-windows`. The tests use temporary directories.
+- Play a video in a Windows browser with its output set to **Default**. Check that you hear it on the Mac and that the PC speakers are silent. Disconnect Echo while the video plays and check that sound returns to the PC. [Desktop audio setup and checks](monitor/README.md#hear-the-windows-desktop-only-in-echo)
+- Enable the microphone in Echo. In a Windows recording app, select the dedicated **Hi-Fi Cable Output** or **CABLE Output** and record a short phrase while the video plays. Pause the video and play back the recording to check your voice.
+- After building, run the identity, session, audio routing and file clipboard tests from `pulse-windows`. They use temporary directories and loopback TLS.
 
   ```powershell
   .\.build\venv\Scripts\python.exe -B -m unittest discover -s tests -v

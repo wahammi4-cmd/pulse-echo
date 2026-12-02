@@ -1,14 +1,20 @@
 """Pulse audio endpoints. The wire format is always 48 kHz signed 16-bit LE."""
 import audioop
 from array import array
+import json
+from pathlib import Path
 import queue
+import subprocess
+import sys
 import threading
 import time
+import unicodedata
 
 
 RATE = 48000
 FRAME_SAMPLES = 960
 STEREO_BYTES = FRAME_SAMPLES * 4
+PACKET_SECONDS = FRAME_SAMPLES / RATE
 
 
 def stereo(pcm, channels):
@@ -38,8 +44,30 @@ def stereo(pcm, channels):
     return data.tobytes()
 
 
+def _audio_helper():
+    for directory in (Path(__file__).resolve().parent, Path(sys.executable).resolve().parent):
+        helper = directory / "PulseAudio.exe"
+        if helper.is_file():
+            return str(helper)
+    raise RuntimeError("PulseAudio.exe is missing from the Pulse installation.")
+
+
+def _loopback_for(pa, endpoint_name):
+    # The wrapper's default analogue lookup uses a substring match. A complete,
+    # unique WASAPI loopback name avoids confusing devices with localized labels.
+    def normalized(name):
+        return unicodedata.normalize("NFC", name).casefold()
+
+    wanted = normalized(endpoint_name + " [Loopback]")
+    matches = [device for device in pa.get_loopback_device_info_generator()
+               if device["isLoopbackDevice"] and normalized(device["name"]) == wanted]
+    if len(matches) != 1:
+        raise RuntimeError("Windows could not uniquely identify the loopback for " + endpoint_name + ".")
+    return matches[0]
+
+
 class DesktopAudio:
-    """Read the current Windows output device, including on a silent desktop."""
+    """Own the remote render route and capture only its WASAPI loopback."""
     def __init__(self):
         self.pa = None
         self.stream = None
@@ -47,25 +75,65 @@ class DesktopAudio:
         self.buffer = bytearray()
         self.rate_state = None
         self.name = ""
+        self.family = None
+        self.guardian = None
+        self._armed = False
+        self._exit_reason = None
+        self._next_packet = None
+        self.padded_frames = 0
+        self.dropped_frames = 0
+        self.source_overflows = 0
+
+    def _route(self):
+        self.guardian = proc = subprocess.Popen(
+            [_audio_helper(), "route"], stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+            stderr=subprocess.DEVNULL, creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+        first = queue.Queue(maxsize=1)
+
+        def handshake():
+            try:
+                first.put(proc.stdout.readline(16384))
+            except OSError:
+                first.put(b"")
+
+        threading.Thread(target=handshake, name="Pulse audio handshake", daemon=True).start()
+        try:
+            welcome = json.loads(first.get(timeout=12))
+        except (ValueError, queue.Empty) as error:
+            raise RuntimeError("Windows did not confirm the remote audio route.") from error
+        if not isinstance(welcome, dict):
+            raise RuntimeError("Windows returned an invalid audio route.")
+        if welcome.get("ok") is not True:
+            raise RuntimeError(welcome.get("error") or "Windows could not route audio to Echo.")
+        self._armed = True
+        if (welcome.get("family") not in ("steam", "vb-cable")
+                or not isinstance(welcome.get("endpoint_name"), str) or not welcome["endpoint_name"]
+                or not isinstance(welcome.get("endpoint_id"), str) or not welcome["endpoint_id"]):
+            raise RuntimeError("Windows did not identify an independent remote audio endpoint.")
+        self.name, self.family = welcome["endpoint_name"], welcome["family"]
 
     def __enter__(self):
         import pyaudiowpatch as pa
-        self.pa = pa.PyAudio()
         try:
-            output = self.pa.get_default_wasapi_loopback()
+            self._route()
+            self.pa = pa.PyAudio()
+            output = _loopback_for(self.pa, self.name)
             self.rate = int(output["defaultSampleRate"])
             self.channels = int(output["maxInputChannels"])
-            self.name = output["name"]
             if not 1 <= self.channels <= 32:
                 raise RuntimeError("The output device does not support loopback recording.")
             def capture(data, count, timing, flags):
+                if flags & pa.paInputOverflow:
+                    self.source_overflows += 1
                 if data:
                     try:
                         self.packets.put_nowait(data)
                     except queue.Full:
                         # Keep the latest samples when the network consumer is delayed.
                         try:
-                            self.packets.get_nowait()
+                            dropped = self.packets.get_nowait()
+                            frames = len(dropped) // (2 * self.channels)
+                            self.dropped_frames += round(frames * RATE / self.rate)
                         except queue.Empty:
                             pass
                         self.packets.put_nowait(data)
@@ -80,11 +148,27 @@ class DesktopAudio:
 
     def read(self):
         """A 20-ms stereo packet; silence when WASAPI pauses its callback."""
-        deadline = time.monotonic() + .02
+        result = self.guardian.poll()
+        if result is not None:
+            if self._exit_reason is None:
+                self._exit_reason = (self._terminal_error(self.guardian, result)
+                                     or "Windows stopped routing desktop audio to Echo.")
+            raise RuntimeError(self._exit_reason)
+        # The WASAPI callback can deliver several buffers together, or arrive a
+        # few milliseconds late. One output clock owns pacing, including silence.
+        now = time.monotonic()
+        if self._next_packet is None:
+            deadline = now + 2 * PACKET_SECONDS
+        elif now - self._next_packet >= PACKET_SECONDS:
+            deadline = now  # A stalled network writer must not accumulate send credit.
+        else:
+            deadline = self._next_packet
+        if deadline > now:
+            time.sleep(deadline - now)
+        self._next_packet = deadline + PACKET_SECONDS
         while len(self.buffer) < STEREO_BYTES:
-            timeout = max(0, deadline - time.monotonic())
             try:
-                packet = self.packets.get(timeout=timeout)
+                packet = self.packets.get_nowait()
             except queue.Empty:
                 if self.stream and not self.stream.is_active():
                     raise RuntimeError("The Windows audio output was disconnected.")
@@ -95,21 +179,67 @@ class DesktopAudio:
             self.buffer.extend(pcm)
         available = bytes(self.buffer[:STEREO_BYTES])
         del self.buffer[:STEREO_BYTES]
+        self.padded_frames += (STEREO_BYTES - len(available)) // 4
         return available.ljust(STEREO_BYTES, b"\0")
 
+    @staticmethod
+    def _terminal_error(proc, result):
+        # Only called after poll/wait observes process exit, so reading cannot
+        # hold up the live audio path while the guardian is watching the route.
+        try:
+            notice = json.loads(proc.stdout.readline(16384))
+        except (ValueError, OSError):
+            notice = None
+        if isinstance(notice, dict):
+            message = notice.get("error")
+            if notice.get("ok") is False and isinstance(message, str) and message:
+                return message
+            if not result and notice.get("ok") is True and notice.get("restored") is True:
+                return None
+        return "Windows could not confirm restoration of the audio route."
+
     def close(self):
-        if self.stream is not None:
-            self.stream.close()
-            self.stream = None
-        if self.pa is not None:
-            self.pa.terminate()
-            self.pa = None
+        stream, self.stream = self.stream, None
+        pa, self.pa = self.pa, None
+        proc, self.guardian = self.guardian, None
+        try:
+            if stream is not None:
+                stream.close()
+        finally:
+            try:
+                if pa is not None:
+                    pa.terminate()
+            finally:
+                if proc is not None:
+                    try:
+                        proc.stdin.close()  # EOF also occurs if the host crashes.
+                        result = proc.wait(timeout=15)
+                        if self._armed and self._exit_reason is None:
+                            message = self._terminal_error(proc, result)
+                            if message:
+                                raise RuntimeError(message)
+                    except subprocess.TimeoutExpired as error:
+                        # The guardian owns restoration; let it finish independently.
+                        raise RuntimeError("Windows is still restoring the previous audio route.") from error
+                    finally:
+                        if proc.poll() is not None:
+                            proc.stdout.close()
+                    self._armed = False
 
     def __exit__(self, *exc):
         self.close()
 
 
-def cable_candidates(sd):
+def _microphone_cable(name):
+    name = name.casefold()
+    if "hi-fi cable" in name:
+        return "hi-fi"
+    if "vb-audio virtual cable" in name or "vb-audio cable" in name:
+        return "vb-cable"
+    return None
+
+
+def cable_candidates(sd, reserved_family=None):
     devices = list(sd.query_devices())
     apis = sd.query_hostapis()
     choices = []
@@ -117,17 +247,13 @@ def cable_candidates(sd):
         if not out["max_output_channels"]:
             continue
         api = apis[out["hostapi"]]["name"]
-        name = out["name"].casefold()
         if api not in ("Windows WASAPI", "Windows WDM-KS"):
             continue
-        if "hi-fi cable" in name:
-            device_family, label, preference = "hi-fi cable", "Hi-Fi Cable Output", 0
-        elif "vb-audio virtual cable" in name or "vb-audio cable" in name:
-            device_family, label, preference = "vb-audio", "CABLE Output", 1
-        else:
+        family = _microphone_cable(out["name"])
+        if family is None or family == reserved_family:
             continue
         pair = next((d for d in devices if d["hostapi"] == out["hostapi"]
-                     and d["max_input_channels"] and device_family in d["name"].casefold()), None)
+                     and d["max_input_channels"] and _microphone_cable(d["name"]) == family), None)
         if not pair:
             continue
         rate = int(pair["default_samplerate"])
@@ -135,6 +261,7 @@ def cable_candidates(sd):
         options = None
         if api == "Windows WASAPI" and rate != int(out["default_samplerate"]):
             options = sd.WasapiSettings(exclusive=True)
+        preference, label = (0, "Hi-Fi Cable Output") if family == "hi-fi" else (1, "CABLE Output")
         choices.append((preference, int(api != "Windows WASAPI"), out["index"],
                         label, rate, min(2, int(out["max_output_channels"])), options))
     return sorted(choices, key=lambda c: c[:3])
@@ -142,7 +269,8 @@ def cable_candidates(sd):
 
 class MicrophoneSink:
     """Send Echo's microphone to the virtual cable. Never uses system speakers."""
-    def __init__(self):
+    def __init__(self, reserved_family=None):
+        self.reserved_family = reserved_family
         self.stream = None
         self.name = ""
         self.buffer = bytearray()
@@ -152,7 +280,7 @@ class MicrophoneSink:
     def __enter__(self):
         import sounddevice as sd
         errors = []
-        for _, _, index, name, rate, channels, options in cable_candidates(sd):
+        for _, _, index, name, rate, channels, options in cable_candidates(sd, self.reserved_family):
             try:
                 self.stream = sd.RawOutputStream(
                     device=index, channels=channels, samplerate=rate, dtype="int16",

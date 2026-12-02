@@ -1,9 +1,11 @@
 """Echo/Pulse v1, length-prefixed messages in a pinned TLS connection."""
 import asyncio
+import audioop
 import contextlib
 import json
 import struct
-import threading
+import time
+from concurrent.futures import ThreadPoolExecutor
 
 from file_channel import FileSession, TransferError
 from identity import PORT
@@ -55,11 +57,12 @@ class Channel:
 
 
 class Server:
-    def __init__(self, identity, address, status, port=PORT):
+    def __init__(self, identity, address, status, port=PORT, audio_meter=None):
         self.identity = identity
         self.address = address
         self.port = port
         self.status = status
+        self.audio_meter = audio_meter
         self.server = None
         self.active = None
         self.files = None
@@ -172,9 +175,9 @@ class Server:
         input_session = None
         mic = None
         jobs = []
-        audio_stop = threading.Event()
         loop = asyncio.get_running_loop()
-        audio_future = None
+        audio_worker = None
+        source = None
         cursor = None
         cursor_state = None
 
@@ -194,19 +197,57 @@ class Server:
                     raise RuntimeError("Capture stopped. Reconnect Echo to the active desktop.")
                 await channel.send(b"V", chunk)
 
-        def desktop_audio():
-            try:
-                with audio_io.DesktopAudio() as source:
-                    while not audio_stop.is_set():
-                        samples = source.read()
-                        if samples and not audio_stop.is_set():
-                            future = asyncio.run_coroutine_threadsafe(channel.send(b"A", samples), loop)
-                            future.result(timeout=7)
-            except Exception as exc:
-                if not audio_stop.is_set():
-                    message = "PC audio: " + str(exc)[:180]
-                    self.status("notice", message)
-                    asyncio.run_coroutine_threadsafe(channel.json({"op": "warning", "message": message}), loop)
+        async def desktop_audio():
+            start = loop.time()
+            blocks = size = peak = 0
+            meter = self.audio_meter
+            previous_write = None
+            gaps, lock_waits, drains = [], [], []
+            last_padding = last_dropped = 0
+            def p95(values):
+                ordered = sorted(values)
+                return round(ordered[(95 * len(ordered) - 1) // 100], 2) if ordered else None
+
+            while True:
+                samples = await loop.run_in_executor(audio_worker, source.read)
+                if samples:
+                    if meter is None:
+                        await channel.send(b"A", samples)
+                        continue
+                    requested = loop.time()
+                    def record_write():
+                        nonlocal previous_write
+                        now = loop.time()
+                        lock_waits.append(1000 * (now - requested))
+                        if previous_write is not None:
+                            gaps.append(1000 * (now - previous_write))
+                        previous_write = now
+                    await channel.send(b"A", samples, before_write=record_write)
+                    blocks += 1
+                    size += len(samples)
+                    peak = max(peak, audioop.max(samples, 2))
+                    now = loop.time()
+                    drains.append(1000 * (now - previous_write))
+                    if now - start >= 1:
+                        try:
+                            padding, dropped = source.padded_frames, source.dropped_frames
+                            record = {"unix_time": time.time(), "seconds": now - start, "packets": blocks,
+                                      "pcm_bytes": size, "peak_s16": peak, "endpoint": source.name,
+                                      "write_gap_p95_ms": p95(gaps), "lock_wait_p95_ms": p95(lock_waits),
+                                      "drain_p95_ms": p95(drains), "write_gap_max_ms": round(max(gaps, default=0), 2),
+                                      "lock_wait_max_ms": round(max(lock_waits), 2), "drain_max_ms": round(max(drains), 2),
+                                      "padded_frames": padding - last_padding, "dropped_frames": dropped - last_dropped}
+                            last_padding, last_dropped = padding, dropped
+                            if await asyncio.to_thread(meter, record) is False:
+                                self.audio_meter = meter = None
+                        except OSError as exc:
+                            self.status("notice", f"Desktop audio meter: {exc}")
+                            meter = None
+                        start = now
+                        blocks = size = peak = 0
+                        gaps.clear()
+                        lock_waits.clear()
+                        drains.clear()
 
         async def clipboard_loop():
             while True:
@@ -230,7 +271,7 @@ class Server:
                 if msg.get("op") == "mic":
                     if msg.get("enabled") is True and mic is None:
                         try:
-                            device = audio_io.MicrophoneSink()
+                            device = audio_io.MicrophoneSink(reserved_family=source.family)
                             device.__enter__()
                             mic = device
                             self.status("mic", str(device.name))
@@ -264,12 +305,20 @@ class Server:
             await asyncio.to_thread(capture.__enter__)
             if self._stop_active.is_set():
                 return
+            # WASAPI opens, reads and closes on the same worker. Queue cleanup there
+            # as well so a cancelled read cannot race restoration of the PC speakers.
+            source = audio_io.DesktopAudio()
+            audio_worker = ThreadPoolExecutor(max_workers=1, thread_name_prefix="PulseAudio")
+            await loop.run_in_executor(audio_worker, source.__enter__)
+            if self._stop_active.is_set():
+                return
             from win_io import InputSession
             input_session = InputSession(capture.rect)
             info = dict(capture.info)
             width, height = capture.rect[2:4]
             info.update({"op":"ready", "width":info.get("width", width), "height":info.get("height", height),
-                         "fps":60, "codec":"h264", "audio_rate":48000})
+                         "fps":60, "codec":"h264", "audio_rate":48000, "audio_channels":2,
+                         "audio_endpoint":source.name})
             if file_token is not None:
                 cache = self.identity.folder.parent / "FileClipboard"
                 self.files = FileSession(file_token, input_session.clipboard, cache, self.status)
@@ -282,17 +331,16 @@ class Server:
             capture_path = str(info.get("backend", "Capturing")).upper()
             display_label = f"{output_name} · {info['refresh']} Hz · {capture_path}" if output_name else capture_path
             self.status("capture", display_label)
-            jobs = [asyncio.create_task(f()) for f in (controls, video_loop, self._stop_active.wait)]
+            self.status("desktop_audio", source.name)
+            jobs = [asyncio.create_task(f()) for f in (controls, video_loop, desktop_audio, self._stop_active.wait)]
             if share_clipboard:
                 jobs.append(asyncio.create_task(clipboard_loop()))
             if capture.local_cursor:
                 jobs.append(asyncio.create_task(cursor_loop()))
-            audio_future = loop.run_in_executor(None, desktop_audio)
             done, _ = await asyncio.wait(jobs, return_when=asyncio.FIRST_COMPLETED)
             for task in done:
                 task.result()
         finally:
-            audio_stop.set()
             for task in jobs:
                 task.cancel()
             file_close = None
@@ -307,11 +355,16 @@ class Server:
             if mic is not None:
                 with contextlib.suppress(Exception):
                     mic.close()
-            await asyncio.to_thread(capture.close)
-            if audio_future is not None:
-                with contextlib.suppress(Exception):
-                    await asyncio.shield(audio_future)
-            if file_close is not None:
-                await file_close
-            self.status("mic", "Off")
-            self.status("capture", "Idle")
+            try:
+                if audio_worker is not None:
+                    try:
+                        await loop.run_in_executor(audio_worker, source.__exit__, None, None, None)
+                    finally:
+                        audio_worker.shutdown()
+            finally:
+                await asyncio.to_thread(capture.close)
+                if file_close is not None:
+                    await file_close
+                self.status("desktop_audio", "Idle")
+                self.status("mic", "Off")
+                self.status("capture", "Idle")

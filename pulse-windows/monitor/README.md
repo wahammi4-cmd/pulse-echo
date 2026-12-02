@@ -1,6 +1,6 @@
-# Windows video, virtual display and microphone
+# Windows video, virtual display and audio
 
-Pulse uses a local FFmpeg installation. **Current PC desktop** captures the current primary display. Install the virtual display to use **Match my Mac** or the fixed Retina and 4K modes. Install a virtual audio cable to send the Mac microphone to Windows apps.
+Pulse uses a local FFmpeg installation. **Current PC desktop** captures the current primary display. Install the virtual display to use **Match my Mac** or the fixed Retina and 4K modes. Windows desktop sound and the Mac microphone use independent audio devices. The combinations below support both directions at once.
 
 ## Enable hardware video encoding
 
@@ -58,13 +58,50 @@ The Windows virtual display must offer the requested size at 60 Hz. Alongside th
 
 To restore an earlier configuration, disconnect Echo and run `.\monitor\Configure-Modes.ps1 -Restore` followed by the backup path the script printed. Reload the virtual display to apply the restored modes.
 
+## Hear the Windows desktop only in Echo
+
+1. Open `mmsys.cpl` on Windows and look under **Playback**. Pulse chooses the first available driver in the order shown below. If neither is installed, download **VB-CABLE for Windows** from VB-Audio, extract the ZIP, run the x64 setup as administrator and restart as directed. [VB-Audio downloads and setup](https://vb-audio.com/Cable/)
+
+   | Available playback device for desktop sound | Separate driver for the Mac microphone |
+   | --- | --- |
+   | **Steam Streaming Speakers**, if already installed | **Hi-Fi CABLE** or **VB-CABLE** |
+   | **CABLE Input**, supplied by standard **VB-CABLE** | **Hi-Fi CABLE** |
+
+2. Leave your preferred PC speakers or headphones selected before connecting. In **Settings → System → Sound → Volume mixer → Apps**, set your browser's output to **Default**. If the browser or site has its own speaker selector, choose the system default there too. On the recording end of a cable used for desktop sound, keep **Listen to this device** off. Disconnect any mixer patch that forwards that cable to the PC speakers.
+3. Connect Echo. Pulse saves the playback devices for the Windows **Console**, **Multimedia** and **Communications** roles, sets all three to the selected virtual output and captures that output through WASAPI loopback. If a supported browser is pinned to another device or keeps playing there, Pulse reports the routing issue. Select **Default** and reconnect.
+4. Disconnect Echo. Pulse restores each role to its previous device if that role still points to the virtual output it selected. A separate helper also restores the route if setup fails or the host process exits unexpectedly. If Windows or a driver refuses restoration, Pulse reports the error when the host is still running.
+
+**Voicemeeter.** If Voicemeeter is running, Pulse uses the signed VB-Audio Remote DLL supplied with the installed mixer. It temporarily mutes the hardware A buses assigned to recognized physical outputs. Mic strips and virtual B buses keep routing to Windows applications. On disconnect or failure, Pulse restores the hardware buses it muted, provided they still have the same device and mute state. If Pulse cannot identify a hardware output or reach the mixer, the reported error identifies the setting or installation to check. [VB-Audio Voicemeeter Remote API](https://github.com/vburel2018/Voicemeeter-SDK)
+
 ## Route the Mac microphone into Windows
 
-1. Download **VB-CABLE for Windows**, extract the full ZIP, run the x64 installer as administrator, click **Install Driver** and restart as the vendor instructs. Pulse also supports **Hi-Fi CABLE & ASIO Bridge**. One cable driver is sufficient. [VB-Audio downloads and setup](https://vb-audio.com/Cable/)
-2. Open `mmsys.cpl`. Find **CABLE Input** under **Playback** and **CABLE Output** under **Recording**. For Hi-Fi Cable, the endpoints are **Hi-Fi Cable Input** and **Hi-Fi Cable Output**. Set both to **48,000 Hz** in **Properties → Advanced**. Hi-Fi Cable requires the same sample rate at both ends in normal pass-through mode. Keep speakers or headphones as the default playback device so Pulse can capture desktop audio with WASAPI. [VB-Audio reference manual](https://vb-audio.com/Cable/VBCABLE_ReferenceManual.pdf)
-3. In Echo, enable **Send my microphone to Windows** and grant microphone access on macOS. Pulse receives 48 kHz mono PCM and writes it to the playback end of the cable. In the Windows app, choose **CABLE Output** or **Hi-Fi Cable Output** as the microphone. Pulse tries Hi-Fi Cable first if both are installed.
-4. Speak and watch the recording input meter in Windows. If the meter responds and the recording app is silent, check its microphone selector and the Windows **Privacy & security → Microphone** settings.
+1. Choose a microphone cable from the table above. Download **Hi-Fi CABLE & ASIO Bridge** or **VB-CABLE for Windows** from the vendor, extract the package, run its x64 installer as administrator and restart as instructed. [VB-Audio downloads and setup](https://vb-audio.com/Cable/)
+2. In `mmsys.cpl`, locate **Hi-Fi Cable Input** under **Playback** and **Hi-Fi Cable Output** under **Recording**. Standard VB-CABLE has **CABLE Input** and **CABLE Output**. Set the playback and recording ends to **48,000 Hz** in **Properties → Advanced**. Hi-Fi Cable requires matching rates in pass-through mode. [VB-Audio reference manual](https://vb-audio.com/Cable/VBCABLE_ReferenceManual.pdf)
+3. In Echo, enable **Send my microphone to Windows** and grant macOS microphone access. Pulse receives 48 kHz mono PCM and writes it to the playback end of the microphone cable. It prefers Hi-Fi Cable and skips any cable reserved for desktop sound. In the Windows recording app select the corresponding **Hi-Fi Cable Output** or **CABLE Output**.
+4. Speak and watch the recording input meter in Windows. If the meter responds and the recording app is silent, check its microphone selector and Windows **Privacy & security → Microphone** settings.
+
+## Test desktop sound and restoration
+
+Play an unmuted YouTube video on Windows and listen through the usual PC speakers. Connect Echo, keep the video playing and verify that it is audible on the Mac while the PC speakers are silent. With headphones on the Mac, record a short phrase in a Windows app using the microphone cable. Pause YouTube and play the recording in Echo to check that it contains your voice. Resume YouTube, disconnect Echo and confirm that the PC speakers play it again. If you use a separate communications output or Voicemeeter, check those device and mute settings against their starting values.
+
+For a read-only snapshot after building, run `.\.build\native\PulseAudio.exe probe` from `pulse-windows`. It reports the three Windows role assignments, render endpoints, output levels, audio sessions and recognized mixer hardware buses. Take snapshots before connecting, during playback and after disconnecting to compare routing.
+
+For optional host-side packet measurements, quit Pulse and start the installed app with `--audio-meter NEW_FILE`. The destination must be a new file. Run this in PowerShell.
+
+```powershell
+$meter = Join-Path $env:TEMP ("Pulse-audio-" + [guid]::NewGuid().ToString("N") + ".json")
+$pulse = Join-Path $env:LOCALAPPDATA 'Programs\Pulse-Native\Pulse.exe'
+Start-Process -FilePath $pulse -ArgumentList ('--audio-meter "{0}"' -f $meter)
+```
+
+Connect Echo, play YouTube, then read the latest completed interval in the same PowerShell window.
+
+```powershell
+Get-Content -Raw -LiteralPath $meter | ConvertFrom-Json
+```
+
+Pulse rewrites the file about once a second with the endpoint name, interval duration, packet count, PCM byte count and largest absolute 16-bit sample sent in that interval. During continuous playback expect about 50 packets per second, each carrying 960 stereo frames. The diagnostic also reports padded or dropped frames, the spacing between writes, the time spent waiting for the shared transport lock, and the time spent draining the socket. Look for positive `packets`, `pcm_bytes` and `peak_s16` while the video is audible. The file contains aggregate values only. Listen on the Mac to verify playback. Deleting the meter file stops collection.
 
 ## Distribution
 
-This repository contains the Pulse source and the display-mode configuration script. Obtain drivers, FFmpeg and NVIDIA tools from their respective vendors. Check the licenses of the specific binaries you plan to redistribute. FFmpeg's license depends on its build configuration. VB-Audio publishes separate terms for bundling its drivers. [FFmpeg licensing](https://ffmpeg.org/legal.html) · [VB-Audio licensing](https://vb-audio.com/Services/licensing.htm) · [Virtual Display Driver](https://github.com/VirtualDrivers/Virtual-Display-Driver)
+Pulse's MIT license covers its own source, including the audio helper. Install FFmpeg, graphics and virtual display drivers, Steam audio devices and VB-Audio products from their respective vendors. The Pulse repository distributes its display configuration script and native helper source. Vendor drivers, installers and the Voicemeeter Remote DLL remain subject to their own licenses. FFmpeg's license depends on its build configuration. VB-Audio publishes separate terms for redistributing drivers. [FFmpeg licensing](https://ffmpeg.org/legal.html) · [VB-Audio licensing](https://vb-audio.com/Services/licensing.htm) · [Virtual Display Driver](https://github.com/VirtualDrivers/Virtual-Display-Driver) · [Valve Steam Remote Play](https://store.steampowered.com/remoteplay)

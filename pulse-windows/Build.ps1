@@ -9,6 +9,7 @@ $venv = Join-Path $work 'venv'
 $py = Join-Path $venv 'Scripts\python.exe'
 $native = Join-Path $work 'native'
 $helper = Join-Path $native 'PulseDisplay.exe'
+$audioHelper = Join-Path $native 'PulseAudio.exe'
 $icon = Join-Path $src 'pulse.ico'
 $entry = Join-Path $src 'pulse.py'
 $requirements = Join-Path $PSScriptRoot 'requirements.txt'
@@ -28,10 +29,12 @@ if ($LASTEXITCODE -ne 0) { throw 'Could not install the dependencies listed in r
 
 & (Join-Path $src 'Build-PulseDisplay.cmd') $native
 if ($LASTEXITCODE -ne 0) { throw 'Could not build PulseDisplay.cpp with MSVC x64 and the Windows SDK.' }
+& (Join-Path $src 'Build-PulseAudio.cmd') $native
+if ($LASTEXITCODE -ne 0) { throw 'Could not build the Windows audio routing helper.' }
 
 $arguments = @(
     '--onefile', '--windowed', '--noconfirm', '--noupx', '--name', 'Pulse',
-    '--icon', $icon, '--add-data', "$icon;.", '--add-binary', "$helper;.",
+    '--icon', $icon, '--add-data', "$icon;.", '--add-binary', "$helper;.", '--add-binary', "$audioHelper;.",
     '--collect-binaries', 'pyaudiowpatch', '--distpath', $dist,
     '--workpath', (Join-Path $work 'pyinstaller'), '--specpath', $work, $entry
 )

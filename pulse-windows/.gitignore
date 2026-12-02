@@ -8,6 +8,8 @@
 !requirements.txt
 !src/
 !src/Build-PulseDisplay.cmd
+!src/Build-PulseAudio.cmd
+!src/PulseAudio.cpp
 !src/PulseDisplay.cpp
 !src/audio_io.py
 !src/file_channel.py
@@ -23,6 +25,7 @@
 !monitor/Configure-Modes.ps1
 !tests/
 !tests/test_first_run.py
+!tests/test_audio_route.py
 !tests/test_match.py
 !tests/test_file_clipboard.py
 !tests/LatencyChart.cpp

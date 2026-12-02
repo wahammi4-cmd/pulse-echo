@@ -233,6 +233,9 @@ class Capture:
 
 
 class Audio:
+    name = "Test remote speakers"
+    family = "steam"
+
     def __enter__(self):
         return self
 
