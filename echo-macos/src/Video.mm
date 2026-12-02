@@ -41,9 +41,15 @@ static void decoded(void *ctx,void *,OSStatus status,VTDecodeInfoFlags,CVImageBu
         view.framebufferOnly=NO; view.colorPixelFormat=MTLPixelFormatBGRA8Unorm;
         view.preferredFramesPerSecond=60; view.paused=NO; view.enableSetNeedsDisplay=NO;
         view.autoResizeDrawable=YES; view.delegate=self;
-        _ci=[CIContext contextWithMTLDevice:view.device options:@{kCIContextCacheIntermediates:@NO}];
         _color=CGColorSpaceCreateWithName(kCGColorSpaceSRGB);
         view.colorspace=_color;
+        // The host sends an 8-bit SDR desktop. Resample its sRGB code values so
+        // fine black strokes retain their contrast on scaled Retina displays.
+        _ci=[CIContext contextWithMTLDevice:view.device options:@{
+            kCIContextWorkingColorSpace:(__bridge id)_color,
+            kCIContextWorkingFormat:@(kCIFormatRGBA8),
+            kCIContextCacheIntermediates:@NO
+        }];
         __weak EchoVideo *weakSelf=self;
         _ts=std::make_unique<TransportStream>([weakSelf](const auto &picture){[weakSelf picture:picture];});
     }
@@ -122,8 +128,8 @@ static void decoded(void *ctx,void *,OSStatus status,VTDecodeInfoFlags,CVImageBu
         CFRelease(matrix);
     }
     @synchronized(self) {
-        // Bound latency when the decoder delivers a burst between display refreshes.
-        if(_pendingFrames.size()>=4) {
+        // Keep short arrival bursts, with at most five refresh intervals of queued latency at 60 Hz.
+        if(_pendingFrames.size()>=6) {
             CVPixelBufferRelease(_pendingFrames.front());
             _pendingFrames.pop_front();
         }

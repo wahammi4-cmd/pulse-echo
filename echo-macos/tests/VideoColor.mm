@@ -3,6 +3,7 @@
 #include <array>
 #include <cmath>
 #include <cstdio>
+#include <cstring>
 
 // Exercise the same callback used for a VideoToolbox output buffer.
 @interface EchoVideo (ColorTest)
