@@ -1,39 +1,39 @@
-# Pulse para Windows
+# Pulse for Windows
 
-Pulse comparte la sesión de escritorio de Windows con Echo en macOS a través de la red local. Captura la pantalla con DXGI, codifica H.264 con NVIDIA NVENC y envía el audio del escritorio con WASAPI. Echo puede enviar teclado, ratón, texto del portapapeles y audio de su micrófono. El anfitrión funciona como aplicación del usuario con la sesión iniciada.
+Pulse streams the signed-in Windows desktop to Echo on a Mac over the local network. It captures the screen with DXGI, encodes H.264 with NVIDIA NVENC and captures desktop audio with WASAPI. Echo sends keyboard and pointer input and can share clipboard text and microphone audio.
 
-## Compilar e instalar
+## Build and install
 
-1. En un PC Windows x64, instala **CPython 3.13 de 64 bits** con Tcl/Tk y **Build Tools para Visual Studio** con la carga **Desarrollo para el escritorio con C++**, MSVC x64 y Windows SDK. La compilación usa un entorno virtual bajo `.build` y descarga las dependencias de `requirements.txt`. [Python para Windows](https://www.python.org/downloads/windows/) · [Herramientas de C++ de Microsoft](https://learn.microsoft.com/en-us/cpp/build/vscpp-step-0-installation?view=msvc-170)
-2. Abre PowerShell en la carpeta `pulse-windows` del repositorio. Ejecuta los dos comandos con tu cuenta habitual. Si tienes varios Python, usa `.\Compilar.ps1 -Python` seguido de la ruta del `python.exe` de 3.13 x64.
+1. Install **64-bit CPython 3.13** with Tcl/Tk and **Visual Studio Build Tools** with the **Desktop development with C++** workload, the x64 MSVC compiler and the Windows SDK. The build creates a virtual environment under `.build` and installs the versions listed in `requirements.txt`. [Python for Windows](https://www.python.org/downloads/windows/) · [Microsoft C++ Build Tools](https://learn.microsoft.com/en-us/cpp/build/vscpp-step-0-installation?view=msvc-170)
+2. Open PowerShell in the `pulse-windows` directory. Run both commands as your usual Windows user. If you have multiple Python installations, pass `-Python` followed by the full path to the 64-bit Python 3.13 executable.
 
    ```powershell
    .\Compilar.ps1
    .\Instalar.ps1
    ```
 
-   El primer comando compila `src/PulseDisplay.cpp` y crea `dist/Pulse.exe`. El segundo instala el ejecutable en `%LOCALAPPDATA%\Programs\Pulse-Native` y crea el acceso **Inicio → Pulse y Echo → Pulse**. Para actualizar, termina tu transmisión, cierra Pulse y repite ambos comandos. La identidad y los emparejamientos se conservan.
-3. Instala el controlador NVIDIA y FFmpeg con `ddagrab` y `h264_nvenc` en el PC que va a transmitir. La pantalla virtual habilita los perfiles Retina y 4K. El cable de audio virtual permite usar el micrófono del Mac en aplicaciones Windows. La guía incluye descargas oficiales, comprobaciones y pasos independientes para cada función. [Preparar vídeo, monitor y micrófono](monitor/GUIA.md)
-4. Conecta los dos equipos a la misma LAN de confianza. Pulse escucha en una IPv4 de un perfil **Privado** o **Dominio**. Para permitir conexiones desde esa subred, ejecuta `.\Permitir-en-LAN.ps1` en PowerShell como administrador desde esta carpeta. Si elevas con una cuenta distinta o instalaste en otra carpeta, pasa `-Programa` con la ruta completa del `Pulse.exe` instalado. La regla se limita a ese ejecutable, TCP **48770** y la subred local.
+   The build compiles `src/PulseDisplay.cpp` and produces `dist/Pulse.exe`. The installer places Pulse in `%LOCALAPPDATA%\Programs\Pulse-Native` and adds **Start → Pulse y Echo → Pulse**. To update, end the stream, quit Pulse and run both commands again. Existing pairings survive an update.
+3. Install the NVIDIA driver and FFmpeg with `ddagrab` and `h264_nvenc`. The virtual display enables the fixed Retina and 4K profiles. A virtual audio cable routes the Mac microphone to Windows apps. [GPU, display and audio setup](monitor/GUIA.md)
+4. Put both devices on the same trusted LAN. Pulse listens on an IPv4 address with a Windows **Private** or **Domain** network profile. To allow the installed executable through Windows Firewall, run `.\Permitir-en-LAN.ps1` in an elevated PowerShell window. If you elevate as another user or installed elsewhere, pass `-Programa` and the full path to the installed `Pulse.exe`. The rule covers that executable, TCP port **48770** and the local subnet.
 
-## Emparejar un Mac por primera vez
+## Pair a Mac
 
-1. Abre **Pulse** en Windows. En el primer arranque genera una clave privada y un certificado TLS propios y empieza con una lista de equipos vacía. Los guarda para ese usuario y PC en `%LOCALAPPDATA%\Pulse\Identity`. Cada usuario debe ejecutar la aplicación en su propio equipo para generar esa identidad.
-2. Pulsa **Exportar host.json** y pasa ese archivo directamente al Mac por un medio de confianza. El descriptor público contiene los campos `host`, `port` y `cert_sha256`. La huella identifica el certificado del PC al que quieres conceder el control.
-3. En el cliente Echo del repositorio, carga ese descriptor siguiendo sus instrucciones. Pulsa **Emparejar Mac** en Pulse e introduce en Echo el PIN de ocho cifras. Caduca a los tres minutos y se consume al emparejar. Echo verifica la huella del certificado antes de enviar el PIN. Windows guarda un resumen criptográfico del token de acceso.
-4. Elige **Escritorio** para la pantalla principal actual, o **Retina bajo la cámara** para solicitar 2560 × 1600 a 60 Hz en la consola con el monitor virtual. Al salir de Echo, Pulse restaura la disposición anterior. **Olvidar equipos** en Pulse revoca los emparejamientos de este usuario.
+1. Launch Pulse. On first run, it creates a private key, a TLS certificate and an empty pairing list in `%LOCALAPPDATA%\Pulse\Identity`. Each host generates its own identity.
+2. Click **Exportar host.json** (Export host profile). Transfer that file directly to the Mac through a trusted channel. It contains `host`, `port` and the public certificate fingerprint in `cert_sha256`.
+3. Import the profile in Echo. Click **Emparejar Mac** (Pair Mac) in Pulse and enter the eight-digit PIN in Echo. The PIN expires after three minutes and can be used once. Echo verifies the certificate fingerprint before sending the PIN. Windows stores a hash of the access token. [Echo setup](../echo-macos/README.md)
+4. Select **Escritorio actual del PC** for the current primary desktop, or **Retina bajo la cámara** for 2560 × 1600 at 60 Hz on the virtual display. When Echo disconnects, Pulse restores the previous display layout. **Olvidar equipos** revokes the saved pairings for this Windows user.
 
-Si tienes varias interfaces de red, puedes iniciar el ejecutable con `--bind-ip` seguido de la IPv4 de la interfaz local deseada. También puedes exportar el descriptor con `--export-host` y una ruta de destino. El descriptor se puede volver a exportar si cambia la dirección del PC. Publica sólo las fuentes del componente. Conserva `host.json`, certificados, credenciales, registros y configuraciones de hardware en los equipos a los que pertenecen.
+With multiple network interfaces, launch Pulse with `--bind-ip` and the IPv4 address of the desired local interface. To export a profile from the command line, pass `--export-host` and a destination path. Export again if the PC's address changes. Keep host profiles, private keys, pairing data, logs and machine-specific settings on their owning devices.
 
-## Verificar la instalación
+## Verify
 
-- Selecciona **Control + Opción + I** en Echo y mueve una ventana. Comprueba por separado el tamaño recibido, los FPS decodificados y las presentaciones en **Pantalla**.
-- Para compartir texto entre sistemas, activa la opción de portapapeles en Echo. Copia una frase en el Bloc de notas con **⌘C**, pégala en el Mac y prueba el recorrido inverso con **⌘V** en Windows.
-- Para comprobar el micrófono, activa su envío en Echo, selecciona **CABLE Output** o **Hi-Fi Cable Output** en la aplicación Windows y graba unos segundos.
-- Para probar la identidad y el emparejamiento del código fuente, ejecuta la orden siguiente desde `pulse-windows` después de compilar. La prueba usa dos carpetas temporales y deja intacta la instalación del usuario.
+- Move a window while the Echo overlay is visible (**Control + Option + I**). Check the received dimensions, the decoding rate and **Pantalla**, the rate presented on the Mac.
+- Enable clipboard sharing in Echo. Use **⌘C** to copy text from Notepad and paste it on the Mac. Copy a different phrase on the Mac and paste it in Windows with **⌘V**.
+- Enable the microphone in Echo. Select **CABLE Output** or **Hi-Fi Cable Output** in the Windows recording app and make a short test recording.
+- After building, run the first-run identity and pairing tests from `pulse-windows`. The tests use temporary directories.
 
   ```powershell
   .\.build\venv\Scripts\python.exe -B -m unittest discover -s tests -v
   ```
 
-El código de Pulse se distribuye bajo la [licencia MIT del repositorio](../LICENSE). Los controladores y las dependencias mantienen sus propias licencias.
+Pulse source is licensed under MIT. Drivers and dependencies retain their own licenses. [Project license](../LICENSE)

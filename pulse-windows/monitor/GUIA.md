@@ -1,17 +1,17 @@
-# Vídeo, pantalla virtual y micrófono en Windows
+# Windows video, virtual display and microphone
 
-La captura de vídeo requiere una GPU NVIDIA con codificación H.264 mediante NVENC y una copia local de FFmpeg. Para transmitir la pantalla principal puedes usar el perfil **Escritorio**. Instala el monitor virtual si quieres que Echo elija la resolución y el refresco en la consola de Windows. Instala el cable de audio si quieres usar el micrófono del Mac como entrada de una aplicación Windows.
+Pulse uses a local FFmpeg installation. The **Escritorio actual del PC** profile captures the current primary desktop. Install the optional virtual display for the fixed Retina and 4K modes and a virtual audio cable to use the Mac microphone in Windows apps.
 
-## 1. Preparar la codificación de vídeo
+## Enable hardware video encoding
 
-1. Busca tu GPU en la columna **H.264 (AVC) YUV 4:2:0** e instala el controlador NVIDIA correspondiente al equipo. [Matriz de compatibilidad de NVIDIA](https://developer.nvidia.com/video-encode-decode-support-matrix) · [Controladores de NVIDIA](https://www.nvidia.com/drivers/)
-2. En PowerShell, instala la distribución de FFmpeg para Windows y abre un terminal nuevo para actualizar el `PATH`. También puedes descargar la compilación x64 de Gyan, extraerla y añadir su carpeta `bin` al `PATH` del usuario que ejecuta Pulse. [Descargas de FFmpeg para Windows](https://ffmpeg.org/download.html#build-windows) · [Compilaciones de Gyan](https://www.gyan.dev/ffmpeg/builds/)
+1. Look up the GPU in NVIDIA's **H.264 (AVC) YUV 4:2:0** column and install the matching driver. [NVIDIA encoder support matrix](https://developer.nvidia.com/video-encode-decode-support-matrix) · [NVIDIA drivers](https://www.nvidia.com/drivers/)
+2. Install FFmpeg in PowerShell, then open a new terminal to pick up the updated `PATH`. You can also extract Gyan's x64 build and add its `bin` directory to the current user's `PATH`. [FFmpeg Windows downloads](https://ffmpeg.org/download.html#build-windows) · [Gyan builds](https://www.gyan.dev/ffmpeg/builds/)
 
    ```powershell
    winget install --id Gyan.FFmpeg --exact
    ```
 
-3. Comprueba que aparecen el filtro `ddagrab` y el codificador `h264_nvenc`. La última orden prueba NVENC con doce imágenes generadas por FFmpeg sin capturar el escritorio. Debe terminar con código 0.
+3. Verify that both `ddagrab` and `h264_nvenc` appear. The third command encodes twelve generated frames. A successful run returns exit code 0.
 
    ```powershell
    ffmpeg -hide_banner -filters | Select-String 'ddagrab'
@@ -20,38 +20,38 @@ La captura de vídeo requiere una GPU NVIDIA con codificación H.264 mediante NV
    $LASTEXITCODE
    ```
 
-## 2. Instalar el monitor para los perfiles Retina y 4K
+## Set up the virtual display
 
-1. En la consola local de Windows x64 descarga **VDD.Control.25.7.23.zip** de VirtualDrivers. El SHA-256 que publica el proveedor para este archivo es `a701f2272e9fcf382849b24f913c6dd07597b3b1116525f2e90182f019609154`. Puedes comprobarlo en PowerShell con `Get-FileHash .\VDD.Control.25.7.23.zip -Algorithm SHA256` desde la carpeta de descarga. [Publicación oficial 25.7.23](https://github.com/VirtualDrivers/Virtual-Display-Driver/releases/tag/25.7.23)
-2. Extrae todo el ZIP conservando sus subcarpetas. Abre **VDD Control.exe**, elige instalar **Virtual Display Driver** y acepta el aviso de administrador de Windows. Deja un monitor virtual y el EDID predeterminado del controlador. En **Administrador de dispositivos → Adaptadores de pantalla** debe aparecer **Virtual Display Driver**. Pulse reconoce el monitor por el identificador `MTT1337`.
-3. Desde la carpeta `pulse-windows`, comprueba los modos del XML. El script localiza `vdd_settings.xml` mediante el valor `VDDPATH` del controlador y utiliza `C:\VirtualDisplayDriver` como ruta predeterminada. Con `-Archivo` puedes indicarle la ruta de otra instalación. El código 0 indica que los tres modos ya están configurados. El código 1 junto a una línea «pendiente» indica que falta algún modo. [Estructura del XML de VirtualDrivers](https://github.com/VirtualDrivers/Virtual-Display-Driver/wiki/How-to-configure-the-driver)
+1. On the Windows x64 console, download **VDD.Control.25.7.23.zip** from VirtualDrivers. The published SHA-256 for that file is `a701f2272e9fcf382849b24f913c6dd07597b3b1116525f2e90182f019609154`. Run `Get-FileHash .\VDD.Control.25.7.23.zip -Algorithm SHA256` in the download directory to compare it. [Official 25.7.23 release](https://github.com/VirtualDrivers/Virtual-Display-Driver/releases/tag/25.7.23)
+2. Extract the full ZIP, keeping its directories. Open **VDD Control.exe**, install **Virtual Display Driver** and approve the Windows administrator prompt. Use one virtual monitor and the driver's default EDID. In **Device Manager → Display adapters**, check for **Virtual Display Driver**. Pulse recognizes the monitor identifier `MTT1337`.
+3. From the `pulse-windows` directory, check the configured modes. The script locates `vdd_settings.xml` through the driver's `VDDPATH` setting and falls back to `C:\VirtualDisplayDriver`. To select a different XML file, pass `-Archivo` and its path. Exit code 0 means all three modes are present. Code 1 with a `pendiente` entry means a mode is missing. [VirtualDrivers configuration format](https://github.com/VirtualDrivers/Virtual-Display-Driver/wiki/How-to-configure-the-driver)
 
    ```powershell
    powershell.exe -NoProfile -File .\monitor\Preparar-Modos.ps1 -Comprobar
    ```
 
-4. Si faltan modos, ejecuta el script con una cuenta que pueda escribir en la carpeta de configuración. Conserva los modos y ajustes existentes y guarda una copia del XML junto al original. Con Echo desconectado, usa la acción de recarga del controlador en **VDD Control**. Si Windows solicita reiniciar, hazlo antes de probar la conexión.
+4. If modes are missing, run the following commands with write access to the configuration directory. The script keeps existing modes and saves a backup beside the XML. Disconnect Echo and use the driver's reload action in **VDD Control**. If Windows requests a restart, complete it before connecting.
 
    ```powershell
    powershell.exe -NoProfile -File .\monitor\Preparar-Modos.ps1
    powershell.exe -NoProfile -File .\monitor\Preparar-Modos.ps1 -Comprobar
    ```
 
-5. Inicia Pulse en la sesión de consola y conecta Echo con **Retina bajo la cámara** (2560 × 1600), **Panel completo** (2560 × 1664) o **4K** (3840 × 2160). Los tres perfiles solicitan 60 Hz. Durante la conexión el monitor físico puede oscurecerse. Al salir, Pulse restaura la disposición previa. **Control + Opción + I** en Echo permite comprobar la resolución recibida y los FPS presentados por el Mac.
+5. Start Pulse in the Windows console session. In Echo, select **Retina bajo la cámara** (2560 × 1600), **Panel completo** (2560 × 1664) or **Monitor externo 4K** (3840 × 2160). Each fixed profile requests 60 Hz. The physical PC screen can go dark during the connection. Pulse restores the previous display layout when you disconnect. **Control + Option + I** shows the decoded resolution and the frame rate presented on the Mac.
 
-Si Pulse no reconoce el monitor, comprueba su identificador con la siguiente orden. Si la lista está vacía, revisa que el adaptador esté habilitado y use el EDID predeterminado. En una sesión RDP, Windows determina el tamaño y el refresco desde su cliente. La prueba de Retina se hace en la consola interactiva.
+If Pulse cannot find the monitor, check the device ID below. An empty result calls for checking that the adapter is enabled and uses the default EDID. With an active RDP session, Windows takes the desktop size and refresh rate from its RDP client. Test the fixed Retina profile in the console session.
 
 ```powershell
 Get-PnpDevice -Class Monitor -PresentOnly | Where-Object InstanceId -like 'DISPLAY\MTT1337\*'
 ```
 
-## 3. Recibir el micrófono del Mac
+## Route the Mac microphone into Windows
 
-1. Descarga **VB-CABLE para Windows** desde VB-Audio. Extrae el ZIP completo, ejecuta como administrador el instalador correspondiente a Windows x64, pulsa **Install Driver** y reinicia Windows según indica el proveedor. Pulse también reconoce **Hi-Fi CABLE & ASIO Bridge**. Basta con instalar uno de los dos. [Descarga e instalación de VB-Audio](https://vb-audio.com/Cable/)
-2. Escribe `mmsys.cpl` en Inicio. En **Reproducción** busca **CABLE Input** y en **Grabar**, **CABLE Output**. Si usas Hi-Fi Cable, los nombres son **Hi-Fi Cable Input** y **Hi-Fi Cable Output**. En **Propiedades → Opciones avanzadas**, selecciona un formato a **48 000 Hz** para ambos extremos. Hi-Fi Cable requiere la misma frecuencia en los dos y funciona en el modo normal de paso directo. Mantén tus altavoces o auriculares como salida predeterminada para que Pulse también capture el sonido del escritorio mediante WASAPI. [Manual de VB-CABLE y Hi-Fi Cable](https://vb-audio.com/Cable/VBCABLE_ReferenceManual.pdf)
-3. En Echo activa **Enviar mi micrófono a Windows** y concede a Echo acceso al micrófono en macOS. Pulse recibe PCM mono a 48 kHz y lo envía al lado de reproducción del cable. En la aplicación de Windows que grabará tu voz, elige **CABLE Output** o **Hi-Fi Cable Output** como micrófono. Si tienes ambos instalados, Pulse intenta primero Hi-Fi Cable.
-4. Habla y comprueba el medidor de la entrada en Windows. Si el medidor responde pero la aplicación sigue en silencio, comprueba su selector de micrófono y el permiso **Privacidad y seguridad → Micrófono** de Windows.
+1. Download **VB-CABLE for Windows**, extract the full ZIP, run the x64 installer as administrator, click **Install Driver** and restart as the vendor instructs. Pulse also supports **Hi-Fi CABLE & ASIO Bridge**. One cable driver is sufficient. [VB-Audio downloads and setup](https://vb-audio.com/Cable/)
+2. Open `mmsys.cpl`. Find **CABLE Input** under **Playback** and **CABLE Output** under **Recording**. For Hi-Fi Cable, the endpoints are **Hi-Fi Cable Input** and **Hi-Fi Cable Output**. Set both to **48,000 Hz** in **Properties → Advanced**. Hi-Fi Cable requires the same sample rate at both ends in normal pass-through mode. Keep speakers or headphones as the default playback device so Pulse can capture desktop audio with WASAPI. [VB-Audio reference manual](https://vb-audio.com/Cable/VBCABLE_ReferenceManual.pdf)
+3. In Echo, enable **Enviar mi micrófono a Windows** and grant microphone access on macOS. Pulse receives 48 kHz mono PCM and writes it to the playback end of the cable. In the Windows app, choose **CABLE Output** or **Hi-Fi Cable Output** as the microphone. Pulse tries Hi-Fi Cable first if both are installed.
+4. Speak and watch the recording input meter in Windows. If the meter responds and the recording app is silent, check its microphone selector and the Windows **Privacy & security → Microphone** settings.
 
-## Distribución
+## Distribution
 
-El repositorio entrega las fuentes de Pulse y este editor de modos. Cada usuario obtiene los controladores, FFmpeg y las herramientas de NVIDIA directamente de sus proveedores. Para distribuir posteriormente un binario, revisa las condiciones de esa compilación concreta. FFmpeg aplica LGPL o GPL según cómo se haya compilado, y VB-Audio publica condiciones específicas para distribuir VB-CABLE junto con otros productos. [Licencias de FFmpeg](https://ffmpeg.org/legal.html) · [Condiciones de VB-Audio](https://vb-audio.com/Services/licensing.htm) · [Proyecto Virtual Display Driver](https://github.com/VirtualDrivers/Virtual-Display-Driver)
+This repository contains the Pulse source and the display-mode configuration script. Obtain drivers, FFmpeg and NVIDIA tools from their respective vendors. Check the licenses of the specific binaries you plan to redistribute. FFmpeg's license depends on its build configuration. VB-Audio publishes separate terms for bundling its drivers. [FFmpeg licensing](https://ffmpeg.org/legal.html) · [VB-Audio licensing](https://vb-audio.com/Services/licensing.htm) · [Virtual Display Driver](https://github.com/VirtualDrivers/Virtual-Display-Driver)
