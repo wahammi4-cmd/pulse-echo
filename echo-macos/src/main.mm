@@ -165,7 +165,8 @@ static NSString *dimensions(NSSize size) {
     NSInteger idx=_mode.indexOfSelectedItem;
     _profile=@[@"retina",@"panel",@"4k",@"desktop",@"match"][idx];
     _startFullScreen=[self isMatch] && _windowed.state!=NSControlStateValueOn;
-    _wantMic=(_mic.state==NSControlStateValueOn); _showStats=YES;
+    _wantMic=(_mic.state==NSControlStateValueOn);
+    _showStats=[NSUserDefaults.standardUserDefaults boolForKey:@"showSessionStatistics"];
     [NSUserDefaults.standardUserDefaults setObject:host forKey:@"lastHost"];
     [NSUserDefaults.standardUserDefaults setInteger:idx forKey:@"profile"];
     [NSUserDefaults.standardUserDefaults setBool:_windowed.state==NSControlStateValueOn forKey:@"matchWindowed"];
@@ -241,7 +242,7 @@ static NSString *dimensions(NSSize size) {
     if(_latencyMessage.length && now<_latencyUntil) [lines addObject:_latencyMessage];
     for(NSUInteger i=0;i<2;++i)
         if(_fileStatus[i].length && (!_fileUntil[i] || now<_fileUntil[i])) [lines addObject:_fileStatus[i]];
-    if(_fitMessage.length) [lines addObject:_fitMessage];
+    if(_showStats && _fitMessage.length) [lines addObject:_fitMessage];
     NSString *message=[lines componentsJoinedByString:@"\n"];
     if(![_fitBanner.stringValue isEqualToString:message]) {
         _fitBanner.stringValue=message; [self layoutDesktop];
@@ -285,7 +286,7 @@ static BOOL validMatchSize(NSSize size,NSDictionary *caps) {
     return ![_matchCapabilities[@"modes_known"] boolValue] || NSEqualSizes([self nearestPublishedMode:size],size);
 }
 - (void)reportUnmatched:(NSSize)desired actual:(NSSize)actual {
-    [self setFitMessage:[NSString stringWithFormat:@"Windows is using %@. This host has no %@ mode at 60 Hz.",dimensions(actual),dimensions(desired)]];
+    [self setFitMessage:[NSString stringWithFormat:@"Windows display: %@ at 60 Hz. The requested size (%@) is unavailable.",dimensions(actual),dimensions(desired)]];
 }
 - (void)startLegacyRetinaOnNewLink:(BOOL)reconnect {
     if(_legacyRetina || _phase!=SessionCapabilities || !_accessToken.length) return;
@@ -333,7 +334,7 @@ static BOOL validMatchSize(NSSize size,NSDictionary *caps) {
             [self finish:[NSString stringWithFormat:@"The Windows virtual display needs a %@ mode at 60 Hz. See the Pulse display guide.",dimensions(desired)]];
             return;
         }
-        [self setFitMessage:[NSString stringWithFormat:@"Requesting %@. This host has no %@ mode at 60 Hz.",
+        [self setFitMessage:[NSString stringWithFormat:@"Requesting %@ at 60 Hz. The requested size (%@) is unavailable.",
                              dimensions(_requestedSize),dimensions(desired)]];
     }
     [self sendStart];
@@ -359,7 +360,7 @@ static BOOL validMatchSize(NSSize size,NSDictionary *caps) {
             [self finish:msg.length?msg:@"Pulse rejected the request."];
         }
     } else if([op isEqual:@"capabilities"] && _phase==SessionCapabilities) [self startMatching:d];
-    else if([op isEqual:@"warning"]) { _warning=msg; _state.stringValue=msg; if(_screen) {_hud.hidden=NO; _hud.stringValue=msg;} }
+    else if([op isEqual:@"warning"]) { _warning=msg; _state.stringValue=msg; if(_screen && _showStats) _hud.stringValue=msg; }
     else if([op isEqual:@"cursor"] && _phase==SessionStreaming && _localCursor &&
             [d[@"shape"] isKindOfClass:NSString.class] && [d[@"visible"] isKindOfClass:NSNumber.class]) {
         [_input setRemoteCursorShape:d[@"shape"] visible:[d[@"visible"] boolValue]];
@@ -550,7 +551,13 @@ static BOOL validMatchSize(NSSize size,NSDictionary *caps) {
 - (void)windowWillEnterFullScreen:(NSNotification *)n { if(n.object==_screen) _changingFullScreen=YES; }
 - (void)windowWillExitFullScreen:(NSNotification *)n { if(n.object==_screen) _changingFullScreen=YES; }
 - (void)finishFullScreenChange {
-    _changingFullScreen=NO; _startFullScreen=NO; [self geometryChanged];
+    _changingFullScreen=NO; _startFullScreen=NO;
+    if([self isMatch] && _screen) {
+        BOOL windowed=(_screen.styleMask&NSWindowStyleMaskFullScreen)==0;
+        _windowed.state=windowed?NSControlStateValueOn:NSControlStateValueOff;
+        [NSUserDefaults.standardUserDefaults setBool:windowed forKey:@"matchWindowed"];
+    }
+    [self geometryChanged];
 }
 - (void)windowDidEnterFullScreen:(NSNotification *)n { if(n.object==_screen) [self finishFullScreenChange]; }
 - (void)windowDidExitFullScreen:(NSNotification *)n { if(n.object==_screen) [self finishFullScreenChange]; }
@@ -566,12 +573,12 @@ static BOOL validMatchSize(NSSize size,NSDictionary *caps) {
         _input=[[InputView alloc] initWithFrame:[self videoRect] device:MTLCreateSystemDefaultDevice()];
         [_screen.contentView addSubview:_input];
         _hud=[NSTextField labelWithString:@"Waiting for video from Pulse…"];
-        _hud.font=[NSFont monospacedSystemFontOfSize:12 weight:NSFontWeightMedium];
+        _hud.hidden=!_showStats; _hud.font=[NSFont monospacedSystemFontOfSize:12 weight:NSFontWeightMedium];
         _hud.drawsBackground=YES; _hud.backgroundColor=[NSColor colorWithWhite:0 alpha:.75]; _hud.textColor=NSColor.whiteColor;
         [_screen.contentView addSubview:_hud];
-        _fitBanner=[NSTextField wrappingLabelWithString:_fitMessage?:@""];
+        _fitBanner=[NSTextField wrappingLabelWithString:@""];
         _fitBanner.textColor=NSColor.whiteColor; _fitBanner.drawsBackground=YES;
-        _fitBanner.backgroundColor=[NSColor colorWithWhite:0 alpha:.78]; _fitBanner.hidden=!_fitMessage.length;
+        _fitBanner.backgroundColor=[NSColor colorWithWhite:0 alpha:.78]; _fitBanner.hidden=YES;
         [_screen.contentView addSubview:_fitBanner];
         _events=[NSEvent addLocalMonitorForEventsMatchingMask:NSEventMaskKeyDown|NSEventMaskKeyUp|NSEventMaskFlagsChanged handler:^NSEvent *(NSEvent *event) {
             EchoApp *app=weakSelf;
@@ -695,7 +702,11 @@ static BOOL validMatchSize(NSSize size,NSDictionary *caps) {
 }
 - (void)shortcut:(unichar)c {
     if(c=='q') {[_input releaseInputs]; [_link sendJSON:@{@"op":@"stop"}]; [self finish:@"Session ended."]; }
-    if(c=='i') {_showStats=!_showStats; _hud.hidden=!_showStats;}
+    if(c=='i') {
+        _showStats=!_showStats;
+        [NSUserDefaults.standardUserDefaults setBool:_showStats forKey:@"showSessionStatistics"];
+        _hud.hidden=!_showStats; [self updateBanner];
+    }
     if(c=='m') [self changeMic];
     if(c=='k') _warning=@"Keyboard input switched between text and physical keys.";
     if(c=='h') [NSApp hide:nil];

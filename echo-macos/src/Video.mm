@@ -32,8 +32,6 @@ static void decoded(void *ctx,void *,OSStatus status,VTDecodeInfoFlags,CVImageBu
     CAMetalLayer *_layer;
     dispatch_queue_t _renderer;
     BOOL _visible, _drawQueued, _stopped;
-    uint64_t _nextSubmission, _inFlight;
-    double _submittedAt;
     std::atomic<uint64_t> _received,_decoded,_presented;
     id<MTLCommandQueue> _queue;
     CIContext *_ci;
@@ -55,6 +53,7 @@ static void decoded(void *ctx,void *,OSStatus status,VTDecodeInfoFlags,CVImageBu
         _layer=(CAMetalLayer *)view.layer;
         if(![_layer isKindOfClass:CAMetalLayer.class]) return nil;
         _layer.displaySyncEnabled=YES;
+        _layer.maximumDrawableCount=2;
         _renderer=dispatch_queue_create("Echo.video.render",dispatch_queue_attr_make_with_qos_class(
             DISPATCH_QUEUE_SERIAL,QOS_CLASS_USER_INTERACTIVE,0));
         _visible=(view.window.occlusionState&NSWindowOcclusionStateVisible)!=0;
@@ -177,39 +176,30 @@ static void decoded(void *ctx,void *,OSStatus status,VTDecodeInfoFlags,CVImageBu
         }
         _decodedSize=CGSizeMake(CVPixelBufferGetWidth(pixel),CVPixelBufferGetHeight(pixel));
         ++_decoded;
-        [self scheduleRenderLockedAt:decodedAt];
+        [self scheduleRenderLocked];
     }
 }
 - (CGSize)decodedSize { @synchronized(self) { return _decodedSize; } }
 - (void)mtkView:(MTKView *)view drawableSizeWillChange:(CGSize)size {}
 - (void)drawInMTKView:(MTKView *)view {
-    @synchronized(self) { [self scheduleRenderLockedAt:CACurrentMediaTime()]; }
+    @synchronized(self) { [self scheduleRenderLocked]; }
 }
 - (void)visibilityChanged:(NSNotification *)notification {
     NSWindow *window=_view.window;
     if(notification.object!=window) return;
     @synchronized(self) {
         _visible=(window.occlusionState&NSWindowOcclusionStateVisible)!=0;
-        if(_visible) [self scheduleRenderLockedAt:CACurrentMediaTime()];
-        else _inFlight=0;
+        if(_visible) [self scheduleRenderLocked];
     }
 }
-// Call under @synchronized(self). There is one Metal submission and one
-// replaceable decoded frame. A hidden or skipped drawable may have no callback.
-- (void)scheduleRenderLockedAt:(double)now {
+// Call under @synchronized(self). The layer supplies the two-drawable limit.
+// Presentation feedback can arrive a refresh late and must not pace submission.
+- (void)scheduleRenderLocked {
     if(_stopped || !_visible || _drawQueued ||
        (!_latestFrame && !(_latencyRun && _latencyRun->usesFifo()))) return;
-    if(_inFlight && now-_submittedAt<.10) return;
     _drawQueued=YES;
     __weak EchoVideo *weakSelf=self;
     dispatch_async(_renderer,^{ @autoreleasepool { [weakSelf renderAvailableFrame]; } });
-}
-- (void)finishSubmission:(uint64_t)submission {
-    @synchronized(self) {
-        if(_inFlight!=submission) return;
-        _inFlight=0;
-        [self scheduleRenderLockedAt:CACurrentMediaTime()];
-    }
 }
 - (void)renderAvailableFrame {
     CVImageBufferRef pixel=nullptr;
@@ -246,7 +236,6 @@ static void decoded(void *ctx,void *,OSStatus status,VTDecodeInfoFlags,CVImageBu
     if(!commands) { @synchronized(self) { _drawQueued=NO; } return; }
     [_ci render:composite toMTLTexture:drawable.texture commandBuffer:commands
          bounds:bounds colorSpace:_color];
-    uint64_t submission=++_nextSubmission;
     __weak EchoVideo *weakSelf=self;
     [drawable addPresentedHandler:^(id<MTLDrawable> shown){
         EchoVideo *strong=weakSelf;
@@ -254,17 +243,12 @@ static void decoded(void *ctx,void *,OSStatus status,VTDecodeInfoFlags,CVImageBu
             ++strong->_presented;
             if(runID) [strong latencyPresented:marker time:shown.presentedTime fifo:fifo generation:runID];
         }
-        [strong finishSubmission:submission];
-    }];
-    [commands addCompletedHandler:^(id<MTLCommandBuffer> result){
-        if(result.status==MTLCommandBufferStatusError) [weakSelf finishSubmission:submission];
     }];
     @synchronized(self) {
         _drawQueued=NO;
         if(_stopped || !_visible) return;
-        _inFlight=submission;
-        _submittedAt=CACurrentMediaTime();
         [commands presentDrawable:drawable]; [commands commit];
+        [self scheduleRenderLocked];
     }
 }
 - (NSArray<NSNumber *> *)counts { return @[@(_received.load()),@(_decoded.load()),@(_presented.load())]; }
@@ -362,7 +346,7 @@ static void decoded(void *ctx,void *,OSStatus status,VTDecodeInfoFlags,CVImageBu
 - (void)stop {
     std::lock_guard<std::mutex> lock(_decoderMutex);
     @synchronized(self) {
-        _stopped=YES; _inFlight=0;
+        _stopped=YES;
         _latencyRun.reset();
         if(_latestFrame) CVPixelBufferRelease(_latestFrame);
         _latestFrame=nullptr;
