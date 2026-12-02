@@ -63,4 +63,4 @@ To build without launching Echo, pass a destination named `Echo.app`.
 
 From the same directory, run `/bin/bash tests/test-video-color.sh` to check Metal color conversion with generated BT.601 and BT.709 samples. Run `python3 tests/test-file-clipboard.py` for a local TLS file-transfer test with a private pasteboard, or `/bin/bash tests/test-legacy-pulse.sh` to verify the connection flow for older hosts. These tests run locally.
 
-Run `/bin/bash tests/test-audio-playback.sh` with an available Mac output to check that stereo playback resumes after repeated Core Audio interruptions. The test sends silent samples and uses its own audio engine.
+Run `/bin/bash tests/test-audio-playback.sh` with an available Mac output to check that both stereo channels resume after repeated Core Audio interruptions. The test mutes its own mixer while checking the signal.
