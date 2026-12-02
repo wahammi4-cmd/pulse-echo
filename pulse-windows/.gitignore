@@ -1,0 +1,23 @@
+# This directory travels between machines. Only release sources are tracked.
+*
+!.gitignore
+!README.md
+!Compilar.ps1
+!Instalar.ps1
+!Permitir-en-LAN.ps1
+!requirements.txt
+!src/
+!src/Build-PulseDisplay.cmd
+!src/PulseDisplay.cpp
+!src/audio_io.py
+!src/identity.py
+!src/pulse.ico
+!src/pulse.py
+!src/transport.py
+!src/video.py
+!src/win_io.py
+!monitor/
+!monitor/GUIA.md
+!monitor/Preparar-Modos.ps1
+!tests/
+!tests/test_first_run.py

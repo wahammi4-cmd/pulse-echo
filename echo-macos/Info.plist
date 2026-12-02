@@ -1,0 +1,16 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0"><dict>
+  <key>CFBundleExecutable</key><string>Echo</string>
+  <key>CFBundleIdentifier</key><string>local.pulse.echo</string>
+  <key>CFBundleDisplayName</key><string>Echo</string>
+  <key>CFBundleName</key><string>Echo</string>
+  <key>CFBundlePackageType</key><string>APPL</string>
+  <key>CFBundleShortVersionString</key><string>1.0.0</string>
+  <key>CFBundleVersion</key><string>1</string>
+  <key>LSMinimumSystemVersion</key><string>14.0</string>
+  <key>NSHighResolutionCapable</key><true/>
+  <key>NSPrefersDisplaySafeAreaCompatibilityMode</key><false/>
+  <key>NSMicrophoneUsageDescription</key><string>Echo envía tu voz al micrófono virtual de tu PC cuando activas el micrófono durante una conexión.</string>
+  <key>NSLocalNetworkUsageDescription</key><string>Echo se conecta al anfitrión Pulse de tu red local para mostrar su escritorio.</string>
+</dict></plist>

@@ -1,0 +1,13 @@
+.DS_Store
+__pycache__/
+*.pyc
+.venv/
+/build/
+**/build/
+*.app/
+host.json
+*.pem
+*.pfx
+*.key
+*.log
+.env
