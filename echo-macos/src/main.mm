@@ -149,7 +149,7 @@ static NSTextField *label(NSString *s,CGFloat size) {
     };
     _link.onMessage=^(char type,NSData *body){
         EchoApp *a=weakSelf; if(!a || a->_link!=weakLink) return;
-        if(type=='V') [a->_video feed:body]; else if(type=='A') [a->_audio play:body];
+        if(type=='A') [a->_audio play:body];
         else {
             id obj=[NSJSONSerialization JSONObjectWithData:body options:0 error:nullptr];
             if([obj isKindOfClass:NSDictionary.class]) [a event:obj];
@@ -210,6 +210,8 @@ static NSTextField *label(NSString *s,CGFloat size) {
     _input.beforePaste=^{[weakSelf clipboardTick];};
     _input.shortcut=^(unichar code){[weakSelf shortcut:code];};
     _video.failure=^(NSString *s){dispatch_async(dispatch_get_main_queue(),^{EchoApp *a=weakSelf;if(a && a->_link==active)[a finish:s];});};
+    EchoVideo *receiver=_video;
+    _link.onVideo=^(NSData *bytes){[receiver feed:bytes];};
     _audio.micBytes=^(NSData *d){[active send:'M' data:d];};
     _hud=[NSTextField labelWithString:@"Esperando imagen de Pulse…"];
     _hud.font=[NSFont monospacedSystemFontOfSize:12 weight:NSFontWeightMedium];
@@ -289,7 +291,7 @@ static NSTextField *label(NSString *s,CGFloat size) {
     if(n.object==_screen && !_cursorHidden){[NSCursor hide];_cursorHidden=YES;}
 }
 - (void)finish:(NSString *)reason {
-    EchoLink *old=_link; _link=nil;
+    EchoLink *old=_link; old.onVideo=nil; _link=nil;
     [_input releaseInputs]; [old close];
     if(_events) {[NSEvent removeMonitor:_events];_events=nil;}
     [_clock invalidate]; _clock=nil; ++_micGeneration; _requestingMic=NO; _micOn=NO; _micAccepted=NO;

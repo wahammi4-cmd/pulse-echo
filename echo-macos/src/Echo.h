@@ -6,6 +6,7 @@ typedef void (^JSONSender)(NSDictionary *);
 @interface EchoLink : NSObject
 @property (copy) void (^onReady)(void);
 @property (copy) void (^onMessage)(char, NSData *);
+@property (atomic, copy) void (^onVideo)(NSData *);
 @property (copy) void (^onClose)(NSString *);
 - (void)openHost:(NSString *)host port:(NSUInteger)port fingerprint:(NSString *)fingerprint;
 - (void)sendJSON:(NSDictionary *)dict;

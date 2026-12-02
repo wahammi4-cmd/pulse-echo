@@ -166,6 +166,9 @@ class VideoSession:
             raise RuntimeError("La pantalla no tiene un área de captura válida.")
         args = [ffmpeg, "-nostdin", "-hide_banner", "-loglevel", "error"]
         if backend.startswith("dxgi"):
+            # NVENC's packed RGB input uses BT.601 coefficients. H.273 code 6
+            # carries those coefficients and is recognized by older macOS clients.
+            matrix_name, matrix_code = "smpte170m", 6
             # A virtual output may live on a different adapter from NVENC.
             # Preserve DXGI as the capture source in that case and transfer BGRA via RAM.
             transfer = ",hwdownload,format=bgra" if backend == "dxgi-copy" else ""
@@ -174,16 +177,22 @@ class VideoSession:
             args += ["-init_hw_device", f"d3d11va=pulse:{self.info['adapter']}",
                      "-filter_hw_device", "pulse", "-filter_complex", graph, "-map", "[screen]"]
         else:
+            matrix_name, matrix_code = "bt709", 1
             args += ["-f", "gdigrab", "-framerate", "60", "-draw_mouse", "1",
                      "-offset_x", str(x), "-offset_y", str(y), "-video_size", f"{width}x{height}",
-                     "-i", "desktop", "-map", "0:v:0", "-pix_fmt", "yuv420p"]
+                     "-i", "desktop", "-map", "0:v:0",
+                     "-vf", "scale=in_range=pc:out_range=tv:out_color_matrix=bt709,format=yuv420p"]
+        # The GDI bitmap decoder can leave frame color properties unspecified.
+        # Set the H.264 SPS explicitly for both SDR paths before repeating headers.
+        headers = ("h264_metadata=video_full_range_flag=0:colour_primaries=1:"
+                   f"transfer_characteristics=13:matrix_coefficients={matrix_code},dump_extra=freq=keyframe")
         args += ["-an", "-c:v", "h264_nvenc", "-profile:v", "high", "-preset", "p2", "-tune", "ull",
                  "-rc", "cbr", "-b:v", f"{self.bitrate}M", "-maxrate", f"{self.bitrate}M",
                  "-bufsize", f"{self.bitrate * 50}k", "-bf", "0", "-g", "60", "-zerolatency", "1",
                  "-rc-lookahead", "0", "-delay", "0", "-forced-idr", "1",
                  "-force_key_frames", "expr:gte(t,n_forced*1)", "-no-scenecut", "1",
-                 "-colorspace", "bt709", "-color_primaries", "bt709", "-color_trc", "bt709",
-                 "-r", "60", "-fps_mode", "cfr", "-bsf:v", "dump_extra=freq=keyframe",
+                 "-color_range", "tv", "-colorspace", matrix_name, "-color_primaries", "bt709",
+                 "-color_trc", "iec61966-2-1", "-r", "60", "-fps_mode", "cfr", "-bsf:v", headers,
                  "-mpegts_flags", "resend_headers", "-muxdelay", "0", "-muxpreload", "0",
                  "-flush_packets", "1", "-f", "mpegts", "pipe:1"]
         proc = _child(args, stdin=subprocess.DEVNULL)

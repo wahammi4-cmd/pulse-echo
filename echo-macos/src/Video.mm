@@ -6,6 +6,7 @@
 #include <memory>
 #include <atomic>
 #include <deque>
+#include <mutex>
 #include "TransportStream.hpp"
 
 @interface EchoVideo()
@@ -17,6 +18,7 @@ static void decoded(void *ctx,void *,OSStatus status,VTDecodeInfoFlags,CVImageBu
 }
 @implementation EchoVideo {
     std::unique_ptr<TransportStream> _ts;
+    std::mutex _decoderMutex;
     VTDecompressionSessionRef _decoder;
     CMVideoFormatDescriptionRef _format;
     std::vector<uint8_t> _sps,_pps;
@@ -41,6 +43,7 @@ static void decoded(void *ctx,void *,OSStatus status,VTDecodeInfoFlags,CVImageBu
         view.autoResizeDrawable=YES; view.delegate=self;
         _ci=[CIContext contextWithMTLDevice:view.device options:@{kCIContextCacheIntermediates:@NO}];
         _color=CGColorSpaceCreateWithName(kCGColorSpaceSRGB);
+        view.colorspace=_color;
         __weak EchoVideo *weakSelf=self;
         _ts=std::make_unique<TransportStream>([weakSelf](const auto &picture){[weakSelf picture:picture];});
     }
@@ -73,7 +76,10 @@ static void decoded(void *ctx,void *,OSStatus status,VTDecodeInfoFlags,CVImageBu
     VTSessionSetProperty(_decoder,kVTDecompressionPropertyKey_RealTime,kCFBooleanTrue);
     return YES;
 }
-- (void)feed:(NSData *)data { if(_ts) _ts->feed((const uint8_t*)data.bytes,data.length); }
+- (void)feed:(NSData *)data {
+    std::lock_guard<std::mutex> lock(_decoderMutex);
+    if(_ts) _ts->feed((const uint8_t*)data.bytes,data.length);
+}
 - (void)picture:(const std::vector<uint8_t>&)bytes {
     NSMutableData *avcc=[NSMutableData dataWithCapacity:bytes.size()];
     BOOL image=NO,key=NO;
@@ -106,6 +112,15 @@ static void decoded(void *ctx,void *,OSStatus status,VTDecodeInfoFlags,CVImageBu
     if(status) { [self clearDecoder]; }
 }
 - (void)gotPixel:(CVImageBufferRef)pixel {
+    // H.273 matrices 5 and 6 use the same coefficients. Core Image recognizes
+    // ITU_R_601_4 (6), but falls back to HD coefficients for VideoToolbox's #5.
+    CFStringRef matrix=(CFStringRef)CVBufferCopyAttachment(pixel,kCVImageBufferYCbCrMatrixKey,nullptr);
+    if(matrix) {
+        if(CVYCbCrMatrixGetIntegerCodePointForString(matrix)==5)
+            CVBufferSetAttachment(pixel,kCVImageBufferYCbCrMatrixKey,kCVImageBufferYCbCrMatrix_ITU_R_601_4,
+                                  kCVAttachmentMode_ShouldPropagate);
+        CFRelease(matrix);
+    }
     @synchronized(self) {
         // Bound latency when the decoder delivers a burst between display refreshes.
         if(_pendingFrames.size()>=4) {
@@ -134,8 +149,11 @@ static void decoded(void *ctx,void *,OSStatus status,VTDecodeInfoFlags,CVImageBu
     CIImage *img=[CIImage imageWithCVPixelBuffer:pixel]; CVPixelBufferRelease(pixel);
     CGSize out=CGSizeMake(drawable.texture.width,drawable.texture.height);
     CGFloat scale=MIN(out.width/img.extent.size.width,out.height/img.extent.size.height);
-    CIImage *scaled=[img imageByApplyingTransform:CGAffineTransformMakeScale(scale,scale)];
-    CGFloat x=(out.width-scaled.extent.size.width)/2.0,y=(out.height-scaled.extent.size.height)/2.0;
+    CIImage *scaled=img;
+    if(scale!=1.0)
+        scaled=[img imageByApplyingFilter:@"CILanczosScaleTransform"
+                      withInputParameters:@{kCIInputScaleKey:@(scale),kCIInputAspectRatioKey:@1}];
+    CGFloat x=round((out.width-scaled.extent.size.width)/2.0),y=round((out.height-scaled.extent.size.height)/2.0);
     scaled=[scaled imageByApplyingTransform:CGAffineTransformMakeTranslation(x,y)];
     CIImage *composite=[scaled imageByCompositingOverImage:[CIImage imageWithColor:CIColor.blackColor]];
     id<MTLCommandBuffer> commands=[_queue commandBuffer];
@@ -149,6 +167,7 @@ static void decoded(void *ctx,void *,OSStatus status,VTDecodeInfoFlags,CVImageBu
 }
 - (NSArray<NSNumber *> *)counts { return @[@(_received.load()),@(_decoded.load()),@(_presented.load())]; }
 - (void)stop {
+    std::lock_guard<std::mutex> lock(_decoderMutex);
     _ts.reset(); [self clearDecoder];
     @synchronized(self) {
         for(CVImageBufferRef frame : _pendingFrames) CVPixelBufferRelease(frame);

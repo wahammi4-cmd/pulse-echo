@@ -90,7 +90,14 @@
                 }
                 if(link->_buffer.length-cursor-5<n) break;
                 NSData *body=[NSData dataWithBytes:p+5 length:n];
-                dispatch_sync(dispatch_get_main_queue(),^{ if(link.onMessage) link.onMessage(type,body); });
+                if(type=='V') {
+                    // Decode on the serial receive queue so a busy UI cannot stall every video packet.
+                    void (^consume)(NSData *)=link.onVideo;
+                    if(consume) consume(body);
+                } else {
+                    // A ready message must finish creating the receiver before the first video packet.
+                    dispatch_sync(dispatch_get_main_queue(),^{ if(link.onMessage) link.onMessage(type,body); });
+                }
                 cursor+=5+n;
             }
             if(cursor) [link->_buffer replaceBytesInRange:NSMakeRange(0,cursor) withBytes:nullptr length:0];
