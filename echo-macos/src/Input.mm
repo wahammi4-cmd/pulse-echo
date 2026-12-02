@@ -8,7 +8,7 @@ static int virtualKey(unsigned k) {
        0x41,0x53,0x44,0x46,0x48,0x47,0x5a,0x58,0x43,0x56,0xe2,0x42,0x51,0x57,0x45,0x52,
        0x59,0x54,0x31,0x32,0x33,0x34,0x36,0x35,0xbb,0x39,0x37,0xbd,0x38,0x30,0xdd,0x4f,
        0x55,0xdb,0x49,0x50,0x0d,0x4c,0x4a,0xde,0x4b,0xba,0xdc,0xbc,0xbf,0x4e,0x4d,0xbe,
-       0x09,0x20,0xc0,0x08,0,0x1b,0xa3,0xa2,0xa0,0x14,0,0xa2,0xa1,0xa5,0xa3,0,
+       0x09,0x20,0xc0,0x08,0,0x1b,0xa3,0xa2,0xa0,0x14,0xa4,0xa2,0xa1,0xa5,0xa3,0,
        0x80,0x6e,0,0x6a,0,0x6b,0,0x0c,0,0,0,0x6f,0x0d,0,0x6d,0x81,
        0x82,0xbb,0x60,0x61,0x62,0x63,0x64,0x65,0x66,0x67,0x83,0x68,0x69,0,0,0,
        0x74,0x75,0x76,0x72,0x77,0x78,0,0x7a,0,0x7c,0x7f,0x7d,0,0x79,0x5d,0x7b,
@@ -21,7 +21,7 @@ static NSUInteger deviceModifier(unsigned k) {
         case 54:return NX_DEVICERCMDKEYMASK; case 55:return NX_DEVICELCMDKEYMASK;
         case 56:return NX_DEVICELSHIFTKEYMASK; case 60:return NX_DEVICERSHIFTKEYMASK;
         case 59:return NX_DEVICELCTLKEYMASK; case 62:return NX_DEVICERCTLKEYMASK;
-        case 61:return NX_DEVICERALTKEYMASK;
+        case 58:return NX_DEVICELALTKEYMASK; case 61:return NX_DEVICERALTKEYMASK;
     }
     return 0;
 }
@@ -29,7 +29,7 @@ static NSUInteger deviceModifier(unsigned k) {
     NSMutableDictionary<NSNumber*,NSNumber*> *_keys;
     NSMutableSet<NSString*> *_buttons;
     NSAttributedString *_marked;
-    BOOL _physical, _deferredV;
+    BOOL _physical, _deferredV, _switchingWindows;
     NSTrackingArea *_tracking;
     NSCursor *_remoteCursor,*_invisibleCursor;
     CGFloat _wheelX,_wheelY;
@@ -92,7 +92,7 @@ static NSUInteger deviceModifier(unsigned k) {
     for(NSNumber *vk in [NSSet setWithArray:_keys.allValues?:@[]]) [self vk:vk.intValue down:NO];
     [_keys removeAllObjects]; [self unmarkText]; [self.inputContext discardMarkedText];
     for(NSString *button in _buttons) if(self.sendInput) self.sendInput(@{@"type":@"button",@"button":button,@"down":@NO});
-    [_buttons removeAllObjects]; _deferredV=NO;
+    [_buttons removeAllObjects]; _deferredV=NO; _switchingWindows=NO;
 }
 - (void)sendClipboardPaste {
     NSArray *held=_keys.allValues;
@@ -115,13 +115,52 @@ static NSUInteger deviceModifier(unsigned k) {
     if(!leftDown && _keys[@(left)]) [self hardware:left down:NO repeat:NO];
     if(!rightDown && _keys[@(right)]) [self hardware:right down:NO repeat:NO];
 }
+- (BOOL)sendMacNavigation:(int)arrow modifiers:(NSEventModifierFlags)flags {
+    enum { End=0x23, Home=0x24, Left=0x25, Up=0x26, Right=0x27, Down=0x28 };
+    if(_physical || arrow<Left || arrow>Down) return NO;
+    NSEventModifierFlags chord=flags&(NSEventModifierFlagCommand|NSEventModifierFlagOption|NSEventModifierFlagControl);
+    if(chord!=NSEventModifierFlagCommand && chord!=NSEventModifierFlagOption) return NO;
+
+    BOOL option=chord==NSEventModifierFlagOption;
+    int target=option?arrow:((arrow==Left || arrow==Up)?Home:End);
+    BOOL needsControl=option || arrow==Up || arrow==Down;
+    NSArray<NSNumber *> *held=_keys.allValues;
+    NSMutableArray<NSNumber *> *changedControls=[NSMutableArray arrayWithCapacity:2];
+    if(needsControl) {
+        if(![held containsObject:@0xa2] && ![held containsObject:@0xa3]) [changedControls addObject:@0xa2];
+    } else {
+        // A held Command represents Windows Control. Home/End need it released
+        // for this stroke, then back for the next shortcut or mouse click.
+        for(NSNumber *control in @[@0xa2,@0xa3])
+            if([held containsObject:control]) [changedControls addObject:control];
+    }
+    for(NSNumber *control in changedControls) [self vk:control.intValue down:needsControl];
+    [self vk:target down:YES];
+    if(![held containsObject:@(target)]) [self vk:target down:NO];
+    for(NSNumber *control in changedControls.reverseObjectEnumerator) [self vk:control.intValue down:!needsControl];
+    return YES;
+}
 - (void)keyEvent:(NSEvent *)e {
     unsigned k=e.keyCode;
+    NSEventModifierFlags flags=e.modifierFlags;
+    BOOL chord=(flags&(NSEventModifierFlagCommand|NSEventModifierFlagControl))!=0;
     [self syncModifier:NSEventModifierFlagCommand left:55 right:54 event:e];
     [self syncModifier:NSEventModifierFlagControl left:59 right:62 event:e];
     [self syncModifier:NSEventModifierFlagShift left:56 right:60 event:e];
+    // Option normally belongs to the Mac input source. For the task switcher
+    // hold Windows left Alt across Tab presses, including on AltGr layouts.
+    if(!(flags&NSEventModifierFlagOption)) _switchingWindows=NO;
+    else if(!_physical && !chord && k==48 && e.type==NSEventTypeKeyDown) _switchingWindows=YES;
+    if(_switchingWindows) {
+        if(_keys[@61]) [self hardware:61 down:NO repeat:NO];
+        [self hardware:58 down:YES repeat:NO];
+    } else if(_physical || chord) {
+        [self syncModifier:NSEventModifierFlagOption left:58 right:61 event:e];
+    } else {
+        if(_keys[@58]) [self hardware:58 down:NO repeat:NO];
+        if(_keys[@61]) [self hardware:61 down:NO repeat:NO];
+    }
     if(e.type==NSEventTypeFlagsChanged) {
-        if(k==61) [self hardware:k down:((e.modifierFlags&deviceModifier(k))!=0) repeat:NO];
         if(k==57 && _physical) { [self vk:0x14 down:YES]; [self vk:0x14 down:NO]; }
         return;
     }
@@ -145,11 +184,11 @@ static NSUInteger deviceModifier(unsigned k) {
     if(k==9 && (e.modifierFlags&chordFlags)==NSEventModifierFlagCommand && self.beforePaste && self.beforePaste()) {
         _deferredV=YES; return;
     }
-    BOOL chord=(e.modifierFlags&(NSEventModifierFlagCommand|NSEventModifierFlagControl|NX_DEVICERALTKEYMASK))!=0;
     int vk=virtualKey(k);
+    if(!_switchingWindows && [self sendMacNavigation:vk modifiers:flags]) return;
     BOOL special=vk==0x08||vk==0x09||vk==0x0d||vk==0x1b||
                  (vk>=0x21 && vk<=0x2e)||(vk>=0x70 && vk<=0x87);
-    if(chord || _physical || special) [self hardware:k down:YES repeat:e.isARepeat];
+    if(_switchingWindows || chord || _physical || special) [self hardware:k down:YES repeat:e.isARepeat];
     else [self interpretKeyEvents:@[e]];
 }
 - (void)keyDown:(NSEvent *)e { [self keyEvent:e]; }

@@ -27,5 +27,6 @@
 !tests/test_first_run.py
 !tests/test_audio_route.py
 !tests/test_match.py
+!tests/test_keyboard.py
 !tests/test_file_clipboard.py
 !tests/LatencyChart.cpp

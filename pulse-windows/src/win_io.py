@@ -107,6 +107,15 @@ CF_UNICODETEXT = 13
 CF_HDROP = 15
 MAX_CLIPBOARD_BYTES = 1_048_576
 BUTTONS = {"left": (2, 4), "right": (8, 16), "middle": (32, 64)}
+# The dedicated navigation cluster shares its low scan codes with the keypad.
+DEDICATED_NAVIGATION = frozenset({
+    0x21, 0x22, 0x23, 0x24,  # Page Up, Page Down, End, Home
+    0x25, 0x26, 0x27, 0x28,  # Left, Up, Right, Down
+    0x2D, 0x2E,              # Insert, Delete
+})
+KEYEVENTF_EXTENDEDKEY = 0x01
+KEYEVENTF_KEYUP = 0x02
+KEYEVENTF_SCANCODE = 0x08
 
 
 def send(events):
@@ -117,13 +126,15 @@ def send(events):
 
 
 def key_event(vk, down):
-    flags = 0 if down else 2
+    flags = 0 if down else KEYEVENTF_KEYUP
     layout = get_layout(window_thread(foreground(), None))
     scan = vk_to_scan(vk, 4, layout)
+    # Some layouts return 004B for both Left and Num4. Preserve which key
+    # Echo requested even when MapVirtualKeyExW omits the E0 prefix.
+    if vk in DEDICATED_NAVIGATION or scan >> 8 == 0xE0:
+        flags |= KEYEVENTF_EXTENDEDKEY
     if scan and scan >> 8 != 0xE1:
-        flags |= 8  # KEYEVENTF_SCANCODE
-        if scan >> 8 == 0xE0:
-            flags |= 1
+        flags |= KEYEVENTF_SCANCODE
         return Input(kind=1, key=Key(0, scan & 255, flags, 0, 0))
     return Input(kind=1, key=Key(vk, 0, flags, 0, 0))
 

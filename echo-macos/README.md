@@ -31,6 +31,14 @@ When an older Pulse cannot negotiate **Match my Mac**, Echo tries the fixed **Re
 
 The three fixed-size profiles and **Match my Mac** use the Windows virtual display. If you use Windows App, first verify that Echo displays the desktop and accepts input. Leave Echo with **Control + Option + Esc**, click **Switch from Windows App to Retina** in Pulse, then reconnect. The Windows session keeps its programs open.
 
+## Use Mac editing shortcuts in Windows
+
+With the Windows desktop focused, **Option + Tab** switches windows. Hold either Option key and press Tab again to move through the list. Add **Shift** to go back, then release Option to activate the highlighted window. Press **Esc** while holding Option to cancel. **Command + Tab** still switches Mac apps.
+
+The four arrow keys move the caret in Windows text fields. Hold **Shift** to extend a selection. In Echo's default text mode, **Option + Left/Right** moves by word and **Option + Up/Down** moves by paragraph. **Command + Left/Right** moves to the start or end of a line, and **Command + Up/Down** moves to the start or end of the document. Add **Shift** to select the same distance. The Windows app determines word and paragraph boundaries.
+
+Either Option key also works with the Mac input source for typing accents and symbols. Press **Control + Option + K** to switch to physical keyboard mode when an app or game needs Windows key combinations. Press it again to return to Mac text editing.
+
 ## Clipboard, microphone and display checks
 
 - **Copy text.** Enable **Share copied text during the session**. In Windows Notepad, copy a phrase with **⌘C**. Hide Echo with **Control + Option + H** and paste into TextEdit with **⌘V**. Copy another phrase in TextEdit, return to Echo and paste in Windows. The limit is 500,000 UTF-8 bytes per copy.
@@ -62,5 +70,7 @@ To build without launching Echo, pass a destination named `Echo.app`.
 ```
 
 From the same directory, run `/bin/bash tests/test-video-color.sh` to check Metal color conversion with generated BT.601 and BT.709 samples. Run `python3 tests/test-file-clipboard.py` for a local TLS file-transfer test with a private pasteboard, or `/bin/bash tests/test-legacy-pulse.sh` to verify the connection flow for older hosts. These tests run locally.
+
+Run `/bin/bash tests/test-navigation-keys.sh` to check the Windows task switcher, Mac editing shortcuts and modifier releases when Echo loses focus.
 
 Run `/bin/bash tests/test-audio-playback.sh` with an available Mac output to check that both stereo channels resume after repeated Core Audio interruptions. The test mutes its own mixer while checking the signal.

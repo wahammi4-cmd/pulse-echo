@@ -1,5 +1,11 @@
 # Changelog
 
+## 1.0.0-beta.3 · 2026-12-02
+
+- Fixed **Option + Tab** in Echo's default keyboard mode. Hold either Option key to cycle through Windows apps and add Shift to reverse direction.
+- Fixed an issue where dedicated arrow keys typed 4, 8, 6 and 2 with Windows Num Lock on. The numeric keypad still follows Num Lock.
+- Added Mac editing shortcuts for words, paragraphs, lines and documents. Both Option keys use the Mac input source for symbols in text mode. [Keyboard controls](echo-macos/README.md#use-mac-editing-shortcuts-in-windows)
+
 ## 1.0.0-beta.2 · 2026-12-02
 
 - Windows desktop audio now follows the Echo session. Pulse routes apps using the Windows default output to **Steam Streaming Speakers** or **VB-CABLE**, captures that output and restores the previous playback devices after disconnect. The Mac microphone uses a separate cable. [Audio setup](pulse-windows/monitor/README.md#hear-the-windows-desktop-only-in-echo)
