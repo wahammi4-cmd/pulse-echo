@@ -6,7 +6,7 @@ Control your Windows PC from a Mac on the same local network. Copy a folder in F
 
 ## Quick start
 
-The beta builds from source. Download the same version on both computers and connect them to the same trusted LAN. [Download the beta source ZIP](https://github.com/wahammi4-cmd/pulse-echo/archive/refs/tags/v1.0.0-beta.1.zip) · [Read the release notes](https://github.com/wahammi4-cmd/pulse-echo/releases/tag/v1.0.0-beta.1)
+The beta builds from source. Download the same version on both computers and connect them to the same trusted LAN. [Download the beta source ZIP](https://github.com/wahammi4-cmd/pulse-echo/archive/refs/tags/v1.0.0-beta.2.zip) · [Read the release notes](https://github.com/wahammi4-cmd/pulse-echo/releases/tag/v1.0.0-beta.2)
 
 **On Windows**, you need an x64 PC, an NVIDIA GPU and driver with H.264 NVENC support, and FFmpeg with `ddagrab` and `h264_nvenc`. Install x64 CPython 3.13 with Tcl/Tk and Visual Studio Build Tools with MSVC x64 and the Windows SDK. From the repository root, run the following in PowerShell. [Windows setup and firewall](pulse-windows/README.md) · [Check GPU and FFmpeg support](pulse-windows/monitor/README.md#enable-hardware-video-encoding)
 
@@ -15,6 +15,8 @@ cd pulse-windows
 .\Build.ps1
 .\Install.ps1
 ```
+
+Before connecting, check that Windows has **Steam Streaming Speakers** or **VB-CABLE** as a playback device. Pulse needs one of these virtual outputs to send desktop sound to the Mac. Leave your usual PC speakers selected and set your browser's output to **Default**. [Windows audio setup](pulse-windows/monitor/README.md#hear-the-windows-desktop-only-in-echo)
 
 To let the Mac reach Pulse on a Windows **Private** or **Domain** network, run `.\Allow-LAN.ps1` from the same directory in an elevated PowerShell window.
 
@@ -46,7 +48,8 @@ During continuous playback, 1.1% of the time fell below 55 presented FPS. These 
 ## Clipboard and audio
 
 - Enable text sharing to use **⌘C** and **⌘V** between apps on both computers. Enable **Share copied files and folders** to paste files or whole folders between Finder and File Explorer in either direction. The receiving app checks each file's SHA-256 before putting the selection on its clipboard. [Clipboard controls](echo-macos/README.md#clipboard-microphone-and-display-checks)
-- Listen to Windows desktop audio on the Mac. To use the Mac microphone in a Windows app, install a supported virtual audio cable on Windows and enable **Send my microphone to Windows** in Echo. [Microphone setup](pulse-windows/monitor/README.md#route-the-mac-microphone-into-windows)
+- Windows desktop sound plays through the speakers or headphones selected on the Mac. Pulse restores the PC's previous playback devices when Echo disconnects. [Desktop audio setup and checks](pulse-windows/monitor/README.md#hear-the-windows-desktop-only-in-echo)
+- To use the Mac microphone at the same time, reserve a separate virtual cable on Windows and enable **Send my microphone to Windows** in Echo. [Microphone setup](pulse-windows/monitor/README.md#route-the-mac-microphone-into-windows)
 
 Mac-to-Windows controller forwarding is planned, starting with the PlayStation 5 DualSense over USB or Bluetooth. [Changelog and roadmap](CHANGELOG.md)
 

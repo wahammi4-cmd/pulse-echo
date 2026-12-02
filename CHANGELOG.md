@@ -1,5 +1,11 @@
 # Changelog
 
+## 1.0.0-beta.2 · 2026-12-02
+
+- Windows desktop audio now follows the Echo session. Pulse routes apps using the Windows default output to **Steam Streaming Speakers** or **VB-CABLE**, captures that output and restores the previous playback devices after disconnect. The Mac microphone uses a separate cable. [Audio setup](pulse-windows/monitor/README.md#hear-the-windows-desktop-only-in-echo)
+- Fixed choppy sound when Windows delivered audio a few milliseconds late. Pulse buffers incoming samples and sends 960 stereo frames every 20 ms at 48 kHz. Previously a late callback could insert a silent packet between two real ones.
+- Echo resumes stereo playback when Core Audio interrupts the output or the Mac switches audio devices.
+
 ## 1.0.0-beta.1 · 2026-12-02
 
 ### Display and input
