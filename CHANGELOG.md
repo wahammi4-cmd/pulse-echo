@@ -7,7 +7,7 @@
 - Corrected the SDR color conversion that made saturated colors look dull. Echo also preserves contrast in small text when macOS scales the image for a Retina display.
 - The performance overlay is hidden by default. **Control + Option + I** toggles it. Echo remembers the overlay setting and the last window or full-screen choice.
 - Added **Match my Mac**. It requests the size of the Echo window or the usable full-screen area below the camera. Echo shows the active Windows resolution when the virtual display cannot supply an exact match.
-- Echo can draw the pointer locally when Pulse supports it. The interactive video path presents the newest decoded frame at the next display refresh.
+- Echo can draw the pointer locally when Pulse supports it. Echo synchronizes playback to the display and holds up to three decoded frames to accommodate irregular arrival times. On supported built-in Retina panels, a full-width native stream avoids an extra scaling pass.
 - Added **Measure input latency…** and a Windows test chart. The test measures the time from a test keystroke to its visible response on the Mac. [Input latency test](echo-macos/README.md#measure-input-latency)
 
 ### Clipboard

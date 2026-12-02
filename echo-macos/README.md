@@ -50,7 +50,7 @@ To measure the delay from a key press in Echo to the new frame presented on the 
 cl /nologo /O2 /std:c++17 /EHsc LatencyChart.cpp user32.lib gdi32.lib /link /SUBSYSTEM:WINDOWS
 ```
 
-Connect with the **2560 × 1600 Retina** profile, run `LatencyChart.exe` on Windows and give its window focus. In Echo, choose **Measure input latency…** from the Echo menu or press **Control + Option + L**. Press **F8** once per prompt, waiting for the count to advance each time. On some Mac keyboards, hold **Fn** to send F8. Echo compares six presses with buffered frames and six showing the newest frame. The local `~/Library/Logs/Echo/input-latency.csv` contains the queue policy, sample number and elapsed times to decode and display.
+Connect with the **2560 × 1600 Retina** profile, run `LatencyChart.exe` on Windows and give its window focus. In Echo, choose **Measure input latency…** from the Echo menu or press **Control + Option + L**. Press **F8** once per prompt, waiting for the count to advance each time. On some Mac keyboards, hold **Fn** to send F8. Echo compares six presses with its normal display-paced queue and six showing the latest decoded frame. The normal queue holds up to three frames. The local `~/Library/Logs/Echo/input-latency.csv` contains the queue policy, sample number and elapsed times to decode and display.
 
 ## Build and test
 

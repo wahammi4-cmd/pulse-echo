@@ -3,6 +3,7 @@
 #import <CoreImage/CoreImage.h>
 #import <QuartzCore/CAMetalLayer.h>
 #import <QuartzCore/CABase.h>
+#import <IOKit/graphics/IOGraphicsTypes.h>
 #import <arpa/inet.h>
 #include <memory>
 #include <atomic>
@@ -17,21 +18,35 @@
 static void decoded(void *ctx,void *,OSStatus status,VTDecodeInfoFlags,CVImageBufferRef pixel,CMTime,CMTime) {
     if(status==noErr && pixel) [(__bridge EchoVideo *)ctx gotPixel:pixel];
 }
+static CGSize nativePanelPixels(CGDirectDisplayID display) {
+    if(!display || !CGDisplayIsBuiltin(display)) return CGSizeZero;
+    NSDictionary *options=@{(__bridge NSString *)kCGDisplayShowDuplicateLowResolutionModes:@YES};
+    CFArrayRef modes=CGDisplayCopyAllDisplayModes(display,(__bridge CFDictionaryRef)options);
+    if(!modes)return CGSizeZero;
+    CGSize output=CGSizeZero;
+    for(CFIndex i=0;i<CFArrayGetCount(modes);i++) {
+        auto mode=(CGDisplayModeRef)CFArrayGetValueAtIndex(modes,i);
+        if(!(CGDisplayModeGetIOFlags(mode)&kDisplayModeNativeFlag))continue;
+        CGSize size=CGSizeMake(CGDisplayModeGetPixelWidth(mode),CGDisplayModeGetPixelHeight(mode));
+        if(output.width>0&&!CGSizeEqualToSize(size,output)){output=CGSizeZero;break;}
+        output=size;
+    }
+    CFRelease(modes);return output;
+}
 @implementation EchoVideo {
     std::unique_ptr<TransportStream> _ts;
     std::mutex _decoderMutex;
     VTDecompressionSessionRef _decoder;
     CMVideoFormatDescriptionRef _format;
     std::vector<uint8_t> _sps,_pps;
-    CVPixelBufferRef _latestFrame;
-    LatencyMarker _latestMarker;
+    DisplayFrames _frames;
     std::unique_ptr<InputLatencyRun> _latencyRun;
     uint64_t _latencyGeneration;
     CGSize _decodedSize;
     __weak MTKView *_view;
-    CAMetalLayer *_layer;
-    dispatch_queue_t _renderer;
-    BOOL _visible, _drawQueued, _stopped;
+    CGDirectDisplayID _panelDisplay;
+    CGSize _panelPixels;
+    BOOL _visible, _stopped;
     std::atomic<uint64_t> _received,_decoded,_presented;
     id<MTLCommandQueue> _queue;
     CIContext *_ci;
@@ -46,16 +61,11 @@ static void decoded(void *ctx,void *,OSStatus status,VTDecodeInfoFlags,CVImageBu
         _queue=[view.device newCommandQueue];
         if(!_queue) return nil;
         view.framebufferOnly=NO; view.colorPixelFormat=MTLPixelFormatBGRA8Unorm;
-        // The stream itself supplies the frame clock. Drawing only on a second,
-        // independent 60 Hz tick loses frames on both sides of a jittery arrival.
-        view.paused=YES; view.enableSetNeedsDisplay=NO;
+        view.preferredFramesPerSecond=60;view.paused=NO;view.enableSetNeedsDisplay=NO;
         view.autoResizeDrawable=YES; view.delegate=self;
-        _layer=(CAMetalLayer *)view.layer;
-        if(![_layer isKindOfClass:CAMetalLayer.class]) return nil;
-        _layer.displaySyncEnabled=YES;
-        _layer.maximumDrawableCount=2;
-        _renderer=dispatch_queue_create("Echo.video.render",dispatch_queue_attr_make_with_qos_class(
-            DISPATCH_QUEUE_SERIAL,QOS_CLASS_USER_INTERACTIVE,0));
+        CAMetalLayer *layer=(CAMetalLayer *)view.layer;
+        if(![layer isKindOfClass:CAMetalLayer.class]) return nil;
+        layer.displaySyncEnabled=YES;layer.maximumDrawableCount=3;
         _visible=(view.window.occlusionState&NSWindowOcclusionStateVisible)!=0;
         _color=CGColorSpaceCreateWithName(kCGColorSpaceSRGB);
         view.colorspace=_color;
@@ -75,6 +85,10 @@ static void decoded(void *ctx,void *,OSStatus status,VTDecodeInfoFlags,CVImageBu
                        name:NSWindowDidMiniaturizeNotification object:view.window];
         [center addObserver:self selector:@selector(visibilityChanged:)
                        name:NSWindowDidChangeOcclusionStateNotification object:view.window];
+        view.postsFrameChangedNotifications=YES;
+        [center addObserver:self selector:@selector(geometryChanged:) name:NSViewFrameDidChangeNotification object:view];
+        [center addObserver:self selector:@selector(geometryChanged:) name:NSWindowDidChangeScreenNotification object:view.window];
+        [center addObserver:self selector:@selector(geometryChanged:) name:NSWindowDidChangeBackingPropertiesNotification object:view.window];
     }
     return self;
 }
@@ -153,7 +167,7 @@ static void decoded(void *ctx,void *,OSStatus status,VTDecodeInfoFlags,CVImageBu
     }
     @synchronized(self) {
         if(_stopped) return;
-        LatencyMarker marker;
+        LatencyMarker marker{ChartCenter::absent,decodedAt};
         if(_latencyRun) {
             bool hadChart=_latencyRun->hasChart();
             marker={readLatencyChart(pixel),decodedAt};
@@ -165,60 +179,65 @@ static void decoded(void *ctx,void *,OSStatus status,VTDecodeInfoFlags,CVImageBu
                 if(!hadChart && _latencyRun->hasChart()) [self reportLatency:_latencyRun->progress()];
             }
         }
-        if(_latestFrame) CVPixelBufferRelease(_latestFrame);
-        _latestFrame=nullptr;
-        if(_latencyRun && _latencyRun->usesFifo()) {
-            _latencyRun->enqueue(pixel,marker);
-        } else {
-            // Normal desktop playback always shows the newest input response.
-            _latestFrame=CVPixelBufferRetain(pixel);
-            _latestMarker=marker;
+        _frames.enqueue(pixel,marker);
+        CGSize size=CGSizeMake(CVPixelBufferGetWidth(pixel),CVPixelBufferGetHeight(pixel));
+        if(!CGSizeEqualToSize(_decodedSize,size)) {
+            _decodedSize=size;
+            __weak EchoVideo *weakSelf=self;
+            dispatch_async(dispatch_get_main_queue(),^{[weakSelf geometryChanged:nil];});
         }
-        _decodedSize=CGSizeMake(CVPixelBufferGetWidth(pixel),CVPixelBufferGetHeight(pixel));
         ++_decoded;
-        [self scheduleRenderLocked];
     }
 }
 - (CGSize)decodedSize { @synchronized(self) { return _decodedSize; } }
 - (void)mtkView:(MTKView *)view drawableSizeWillChange:(CGSize)size {}
-- (void)drawInMTKView:(MTKView *)view {
-    @synchronized(self) { [self scheduleRenderLocked]; }
+- (void)geometryChanged:(NSNotification *)note {
+    MTKView *view=_view;
+    NSWindow *window=view.window;
+    NSScreen *screen=window.screen;
+    CGSize source;
+    @synchronized(self){if(_stopped)return;source=_decodedSize;}
+    if(!screen || !window || NSIsEmptyRect(view.bounds))return;
+    CGDirectDisplayID display=[screen.deviceDescription[@"NSScreenNumber"] unsignedIntValue];
+    if(display!=_panelDisplay){_panelDisplay=display;_panelPixels=nativePanelPixels(display);}
+    NSRect desktop=[window convertRectToScreen:[view convertRect:view.bounds toView:nil]];
+    NSSize backing=[view convertSizeToBacking:view.bounds.size];
+    NSRect area=screen.frame;
+    BOOL spansPanel=fabs(NSMinX(desktop)-NSMinX(area))<1 && fabs(NSMaxX(desktop)-NSMaxX(area))<1
+                   && desktop.size.height>=.94*area.size.height && area.size.height>0;
+    if(spansPanel && _panelPixels.width>0 && source.width==_panelPixels.width && backing.width>source.width+1) {
+        // Use the native framebuffer for a native-width stream on a scaled internal panel.
+        // The view's point geometry, safe area and input coordinates stay in AppKit.
+        CGSize target=CGSizeMake(_panelPixels.width,round(_panelPixels.height*desktop.size.height/area.size.height));
+        if(target.height>=source.height && target.height-source.height<=.04*_panelPixels.height) {
+            view.autoResizeDrawable=NO;
+            if(!CGSizeEqualToSize(view.drawableSize,target))view.drawableSize=target;
+            return;
+        }
+    }
+    if(!view.autoResizeDrawable){view.autoResizeDrawable=YES;view.drawableSize=backing;}
 }
 - (void)visibilityChanged:(NSNotification *)notification {
     NSWindow *window=_view.window;
     if(notification.object!=window) return;
     @synchronized(self) {
         _visible=(window.occlusionState&NSWindowOcclusionStateVisible)!=0;
-        if(_visible) [self scheduleRenderLocked];
+        if(!_visible)_frames.clear();
     }
 }
-// Call under @synchronized(self). The layer supplies the two-drawable limit.
-// Presentation feedback can arrive a refresh late and must not pace submission.
-- (void)scheduleRenderLocked {
-    if(_stopped || !_visible || _drawQueued ||
-       (!_latestFrame && !(_latencyRun && _latencyRun->usesFifo()))) return;
-    _drawQueued=YES;
-    __weak EchoVideo *weakSelf=self;
-    dispatch_async(_renderer,^{ @autoreleasepool { [weakSelf renderAvailableFrame]; } });
-}
-- (void)renderAvailableFrame {
+- (void)drawInMTKView:(MTKView *)view {
     CVImageBufferRef pixel=nullptr;
     LatencyMarker marker;
     uint64_t runID=0;
-    bool fifo=false;
-    // nextDrawable can wait for the compositor. Neither input nor decoding
-    // waits with it. Choose the frame only after the texture is available.
-    id<CAMetalDrawable> drawable=[_layer nextDrawable];
+    bool paced=true;
     @synchronized(self) {
-        if(!drawable || !_visible || _stopped) { _drawQueued=NO; return; }
-        if(_latencyRun) {runID=_latencyGeneration;fifo=_latencyRun->usesFifo();}
-        if(fifo) {
-            pixel=_latencyRun->take(marker);
-        } else {
-            pixel=_latestFrame;_latestFrame=nullptr;marker=_latestMarker;
-        }
-        if(!pixel) { _drawQueued=NO; return; }
+        if(!_visible||_stopped)return;
+        if(_latencyRun && _latencyRun->hasChart()){runID=_latencyGeneration;paced=_latencyRun->usesPacing();}
+        pixel=_frames.take(marker,CACurrentMediaTime(),paced);
     }
+    if(!pixel)return;
+    id<CAMetalDrawable> drawable=view.currentDrawable;
+    if(!drawable){CVPixelBufferRelease(pixel);return;}
     CIImage *img=[CIImage imageWithCVPixelBuffer:pixel]; CVPixelBufferRelease(pixel);
     CGSize out=CGSizeMake(drawable.texture.width,drawable.texture.height);
     CGFloat scale=MIN(out.width/img.extent.size.width,out.height/img.extent.size.height);
@@ -233,7 +252,7 @@ static void decoded(void *ctx,void *,OSStatus status,VTDecodeInfoFlags,CVImageBu
         ? [scaled imageBySettingAlphaOneInExtent:bounds]
         : [scaled imageByCompositingOverImage:[CIImage imageWithColor:CIColor.blackColor]];
     id<MTLCommandBuffer> commands=[_queue commandBuffer];
-    if(!commands) { @synchronized(self) { _drawQueued=NO; } return; }
+    if(!commands)return;
     [_ci render:composite toMTLTexture:drawable.texture commandBuffer:commands
          bounds:bounds colorSpace:_color];
     __weak EchoVideo *weakSelf=self;
@@ -241,15 +260,10 @@ static void decoded(void *ctx,void *,OSStatus status,VTDecodeInfoFlags,CVImageBu
         EchoVideo *strong=weakSelf;
         if(strong && shown.presentedTime>0) {
             ++strong->_presented;
-            if(runID) [strong latencyPresented:marker time:shown.presentedTime fifo:fifo generation:runID];
+            if(runID) [strong latencyPresented:marker time:shown.presentedTime paced:paced generation:runID];
         }
     }];
-    @synchronized(self) {
-        _drawQueued=NO;
-        if(_stopped || !_visible) return;
-        [commands presentDrawable:drawable]; [commands commit];
-        [self scheduleRenderLocked];
-    }
+    [commands presentDrawable:drawable];[commands commit];
 }
 - (NSArray<NSNumber *> *)counts { return @[@(_received.load()),@(_decoded.load()),@(_presented.load())]; }
 - (void)reportLatency:(NSString *)message {
@@ -330,10 +344,10 @@ static void decoded(void *ctx,void *,OSStatus status,VTDecodeInfoFlags,CVImageBu
         }
     });
 }
-- (void)latencyPresented:(LatencyMarker)marker time:(double)time fifo:(bool)fifo generation:(uint64_t)runID {
+- (void)latencyPresented:(LatencyMarker)marker time:(double)time paced:(bool)paced generation:(uint64_t)runID {
     @synchronized(self) {
         if(!_latencyRun || _latencyGeneration!=runID) return;
-        auto result=_latencyRun->presented(marker,time,fifo);
+        auto result=_latencyRun->presented(marker,time,paced);
         if(result==InputLatencyRun::Result::writeError) {
             _latencyRun.reset();
             [self reportLatency:@"Could not write the input latency log."];
@@ -348,8 +362,7 @@ static void decoded(void *ctx,void *,OSStatus status,VTDecodeInfoFlags,CVImageBu
     @synchronized(self) {
         _stopped=YES;
         _latencyRun.reset();
-        if(_latestFrame) CVPixelBufferRelease(_latestFrame);
-        _latestFrame=nullptr;
+        _frames.clear();
         _decodedSize=CGSizeZero;
     }
     _ts.reset(); [self clearDecoder];

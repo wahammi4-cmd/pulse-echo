@@ -41,15 +41,39 @@ struct LatencyMarker {
     double decodedAt=0;
 };
 
+// A single spare frame absorbs ordinary capture / network jitter. Capping the
+// entire queue at three bounds the response delay even during a burst.
+class DisplayFrames {
+    struct Frame { CVPixelBufferRef pixel; LatencyMarker marker; };
+    std::deque<Frame> frames;
+    bool primed=false;
+    void drop() { CVPixelBufferRelease(frames.front().pixel);frames.pop_front(); }
+public:
+    DisplayFrames()=default;
+    DisplayFrames(const DisplayFrames&)=delete;
+    DisplayFrames& operator=(const DisplayFrames&)=delete;
+    ~DisplayFrames(){ clear(); }
+    void clear(){ while(!frames.empty())drop();primed=false; }
+    void enqueue(CVPixelBufferRef pixel,LatencyMarker marker) {
+        if(frames.size()==3)drop();
+        frames.push_back({CVPixelBufferRetain(pixel),marker});
+    }
+    CVPixelBufferRef take(LatencyMarker &marker,double now,bool paced) {
+        if(frames.empty()){primed=false;return nullptr;}
+        while(frames.size()>1 && (!paced || now-frames.front().marker.decodedAt>.065))drop();
+        if(paced && !primed && frames.size()==1 && now-frames.front().marker.decodedAt<1./60.)
+            return nullptr;
+        primed=paced;
+        auto frame=frames.front();frames.pop_front();marker=frame.marker;return frame.pixel;
+    }
+};
+
 struct LatencySample {
     double decodedMs;
     double displayedMs;
 };
 
 class InputLatencyRun {
-    struct QueuedFrame { CVPixelBufferRef pixel; LatencyMarker marker; };
-    std::deque<QueuedFrame> frames;
-    bool prefill=true;
     std::vector<LatencySample> samples;
     __strong NSFileHandle *file;
     unsigned markedFrames=0;
@@ -61,10 +85,10 @@ public:
     explicit InputLatencyRun(NSFileHandle *log): file(log) {}
     InputLatencyRun(const InputLatencyRun&)=delete;
     InputLatencyRun& operator=(const InputLatencyRun&)=delete;
-    ~InputLatencyRun() { clearFrames(); [file closeAndReturnError:nullptr]; }
+    ~InputLatencyRun() { [file closeAndReturnError:nullptr]; }
 
     bool hasChart() const { return markedFrames>=3; }
-    bool usesFifo() const { return hasChart() && samples.size()<perPolicy; }
+    bool usesPacing() const { return hasChart() && samples.size()<perPolicy; }
     bool complete() const { return samples.size()==2*perPolicy; }
     double pendingKey() const { return sentAt; }
     void abandonKey(double now) { sentAt=0; firstChangeAt=0; allowKeyAfter=now+.30; }
@@ -88,39 +112,23 @@ public:
         return true;
     }
 
-    void clearFrames() {
-        for(const auto &frame:frames) CVPixelBufferRelease(frame.pixel);
-        frames.clear();prefill=true;
-    }
-    void enqueue(CVPixelBufferRef pixel,LatencyMarker marker) {
-        if(frames.size()==6) {CVPixelBufferRelease(frames.front().pixel);frames.pop_front();}
-        frames.push_back({CVPixelBufferRetain(pixel),marker});
-    }
-    CVPixelBufferRef take(LatencyMarker &marker) {
-        if(frames.empty()) {prefill=true;return nullptr;}
-        if(prefill && frames.size()==1) {prefill=false;return nullptr;}
-        prefill=false;
-        auto frame=frames.front();frames.pop_front();marker=frame.marker;
-        return frame.pixel;
-    }
-
     // Old drawable completions can arrive after a switch to another playback policy.
     enum class Result { unchanged, recorded, writeError };
-    Result presented(LatencyMarker frame,double time,bool fifo) {
-        if(!hasChart() || fifo!=usesFifo() || time<=lastShownAt) return Result::unchanged;
+    Result presented(LatencyMarker frame,double time,bool paced) {
+        if(!hasChart() || paced!=usesPacing() || time<=lastShownAt) return Result::unchanged;
         lastShown=frame.center;lastShownAt=time;
         if(sentAt<=0 || firstChangeAt<=0 || frame.center!=target || frame.decodedAt<sentAt ||
            time<firstChangeAt) return Result::unchanged;
         LatencySample sample={(firstChangeAt-sentAt)*1000,(time-sentAt)*1000};
         size_t index=samples.size()%perPolicy+1;
         NSString *line=[NSString stringWithFormat:@"%@,%zu,%.3f,%.3f\n",
-                        fifo?@"fifo6":@"latest",index,sample.decodedMs,sample.displayedMs];
+                        paced?@"paced3":@"latest",index,sample.decodedMs,sample.displayedMs];
         NSData *data=[line dataUsingEncoding:NSUTF8StringEncoding];
         if(![file writeData:data error:nullptr]) return Result::writeError;
         samples.push_back(sample);
         sentAt=0;firstChangeAt=0;allowKeyAfter=time+.17;
         if(samples.size()==perPolicy) {
-            clearFrames();lastShown=ChartCenter::absent;lastShownAt=0;
+            lastShown=ChartCenter::absent;lastShownAt=0;
         }
         return Result::recorded;
     }
@@ -133,10 +141,10 @@ public:
                 std::sort(times.begin(),times.end());
                 return (times[perPolicy/2-1]+times[perPolicy/2])*.5;
             };
-            return [NSString stringWithFormat:@"Median input to display was %.0f ms with FIFO and %.0f ms with the latest frame.",
+            return [NSString stringWithFormat:@"Median input to display was %.0f ms with display pacing and %.0f ms with the latest frame.",
                     median(0),median(perPolicy)];
         }
         return [NSString stringWithFormat:@"%@ %zu/%zu. Press F8 once and wait for this count to change.",
-                samples.size()<perPolicy?@"FIFO":@"Latest frame",samples.size()%perPolicy,perPolicy];
+                samples.size()<perPolicy?@"Display pacing":@"Latest frame",samples.size()%perPolicy,perPolicy];
     }
 };
