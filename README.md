@@ -1,10 +1,12 @@
 # Pulse and Echo
 
-**Pulse** is a remote desktop host for Windows. **Echo** is its native macOS client. Together they let you control a signed-in Windows PC from a Mac on the same local network. Pulse captures the desktop and encodes H.264 video with NVIDIA NVENC. Echo displays it using VideoToolbox and Metal. The apps connect directly over TLS and run independently of Sunshine and Moonlight.
+Control your Windows PC from a Mac on the same local network. Copy a folder in Finder and paste it into File Explorer, or use your MacBook's microphone in a Windows call.
+
+**Pulse** runs on the signed-in Windows PC and encodes the desktop with NVIDIA NVENC. **Echo** is the native macOS client. It decodes H.264 with VideoToolbox and displays it with Metal. The apps connect directly over TLS and run independently of Sunshine and Moonlight.
 
 ## Quick start
 
-Download **Source code (zip)** from the GitHub release, or clone this repository. Use the same version on both computers and connect them to the same trusted LAN.
+The beta builds from source. Download the same version on both computers and connect them to the same trusted LAN. [Download the beta source ZIP](https://github.com/wahammi4-cmd/pulse-echo/archive/refs/tags/v1.0.0-beta.1.zip) · [Read the release notes](https://github.com/wahammi4-cmd/pulse-echo/releases/tag/v1.0.0-beta.1)
 
 **On Windows**, you need an x64 PC, an NVIDIA GPU and driver with H.264 NVENC support, and FFmpeg with `ddagrab` and `h264_nvenc`. Install x64 CPython 3.13 with Tcl/Tk and Visual Studio Build Tools with MSVC x64 and the Windows SDK. From the repository root, run the following in PowerShell. [Windows setup and firewall](pulse-windows/README.md) · [Check GPU and FFmpeg support](pulse-windows/monitor/README.md#enable-hardware-video-encoding)
 
