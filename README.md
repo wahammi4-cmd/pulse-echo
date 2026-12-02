@@ -4,7 +4,7 @@
 
 ## Quick start
 
-Get a copy of this repository on both computers and connect them to the same trusted LAN.
+Download **Source code (zip)** from the GitHub release, or clone this repository. Use the same version on both computers and connect them to the same trusted LAN.
 
 **On Windows**, you need an x64 PC, an NVIDIA GPU and driver with H.264 NVENC support, and FFmpeg with `ddagrab` and `h264_nvenc`. Install x64 CPython 3.13 with Tcl/Tk and Visual Studio Build Tools with MSVC x64 and the Windows SDK. From the repository root, run the following in PowerShell. [Windows setup and firewall](pulse-windows/README.md) · [Check GPU and FFmpeg support](pulse-windows/monitor/README.md#enable-hardware-video-encoding)
 
@@ -26,11 +26,20 @@ To let the Mac reach Pulse on a Windows **Private** or **Domain** network, run `
 
 ## Retina, window size and frame rate
 
-**Retina below the camera** requests a 2560 × 1600 Windows desktop at 60 Hz. **Match my Mac** uses one Windows pixel per usable Mac point. In full screen it leaves the camera strip clear. With **Open in a window**, it matches the area inside the window. Both profiles require the Windows virtual display driver. For an exact match, the driver must offer the requested mode at 60 Hz. Echo shows the actual resolution when a different mode is selected. [Configure virtual display modes](pulse-windows/monitor/README.md#match-a-mac-screen-or-window)
+**Retina below the camera** requests a 2560 × 1600 Windows desktop at 60 Hz. **Match my Mac** uses one Windows pixel per usable Mac point. In full screen it leaves the camera strip clear. With **Open in a window**, it matches the area inside the window. Both profiles require the Windows virtual display driver. For an exact match, the driver must offer the requested mode at 60 Hz. The optional performance overlay shows the resolution Windows is using. [Configure virtual display modes](pulse-windows/monitor/README.md#match-a-mac-screen-or-window)
 
 The stream targets 60 FPS. Press **Control + Option + I** to see how many frames Echo actually receives (**↓**), decodes (**Dec.**) and presents on the Mac display (**Display**) each second. To measure your setup, keep the full-screen desktop in motion for a minute and read the three rates in `~/Library/Logs/Echo/latest-session.csv`. [Display checks](echo-macos/README.md#clipboard-microphone-and-display-checks)
 
-A one-minute full-screen test at 2560 × 1600 on an Apple M3 MacBook Air and an NVIDIA GeForce RTX 3070 received **59.98 FPS**, decoded **60.00 FPS** and presented **53.27 FPS**. These figures are from a moving Windows desktop on a LAN.
+### Measured Retina performance
+
+At 2560 × 1600 on a 13-inch M3 MacBook Air connected over a LAN to a GeForce RTX 3070, Echo received and decoded **60.00 FPS**. Metal confirmed the following presentation rates. The averages and medians are weighted by sample duration.
+
+| Playback interval | Duration | Average presented FPS | Median presented FPS |
+| --- | ---: | ---: | ---: |
+| Longest interval of continuous presentation | 76 min 19 s | 59.42 | 59.97 |
+| First to last presentation, including pauses | 87 min 34 s | 57.46 | 59.96 |
+
+During continuous playback, 1.1% of the time fell below 55 presented FPS. These figures describe normal session playback with unclassified desktop activity. The preceding renderer averaged 53.27 presented FPS in a separate one-minute moving-pattern test.
 
 ## Clipboard and audio
 
