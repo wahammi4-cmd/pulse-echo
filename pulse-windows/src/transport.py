@@ -5,22 +5,35 @@ import json
 import struct
 import threading
 
+from file_channel import FileSession, TransferError
 from identity import PORT
+import video
 
 HEADER = struct.Struct("!cI")
 MAX_JSON = 1024 * 1024
 
 
-async def read_frame(reader):
+class PairingRequired(ValueError):
+    pass
+
+
+async def read_frame(reader, *, files=False):
     kind, length = HEADER.unpack(await reader.readexactly(HEADER.size))
-    limit = {b"J": MAX_JSON, b"M": 24000}.get(kind, 0)
+    if kind == b"J":
+        limit = MAX_JSON
+    elif files and kind == b"F":
+        limit = 65536
+    elif not files and kind == b"M":
+        limit = 24000
+    else:
+        limit = 0
     if not 0 < length <= limit:
-        raise ValueError("Trama no válida.")
+        raise ValueError("Invalid frame.")
     payload = await reader.readexactly(length)
     if kind == b"J":
         payload = json.loads(payload.decode("utf-8"))
         if not isinstance(payload, dict):
-            raise ValueError("Mensaje JSON no válido.")
+            raise ValueError("Invalid JSON message.")
     return kind, payload
 
 
@@ -46,7 +59,11 @@ class Server:
         self.status = status
         self.server = None
         self.active = None
+        self.files = None
         self.clients = set()
+        self.stopping = False
+        self._stop_active = None
+        self._released = None
 
     async def start(self):
         self.server = await asyncio.start_server(self.handle, self.address, self.port,
@@ -54,6 +71,7 @@ class Server:
                                                  ssl_shutdown_timeout=1, limit=MAX_JSON + 8)
 
     async def stop(self):
+        self.stopping = True
         if self.server is not None:
             self.server.close()
             await self.server.wait_closed()
@@ -65,13 +83,9 @@ class Server:
             await asyncio.gather(*(w.wait_closed() for w in clients), return_exceptions=True)
 
     async def disconnect(self):
-        if self.active is not None:
-            self.active.close()
-            # Let the handler close devices and restore display before exiting the loop.
-            for _ in range(100):
-                if self.active is None:
-                    break
-                await asyncio.sleep(.1)
+        if self._stop_active is not None:
+            self._stop_active.set()
+            await self._released.wait()
 
     async def handle(self, reader, writer):
         channel = Channel(writer)
@@ -82,60 +96,99 @@ class Server:
         try:
             kind, msg = await asyncio.wait_for(read_frame(reader), 8)
             if kind != b"J":
-                raise ValueError("Se requiere emparejamiento.")
+                raise ValueError("Pair this device with Pulse first.")
             if msg.get("op") == "pair":
                 token = self.identity.pair(msg.get("pin"), msg.get("name", "Echo"))
                 if token is None:
-                    raise ValueError("PIN incorrecto o caducado. Genera otro en Pulse.")
+                    raise ValueError("The PIN is incorrect or has expired. Generate a new PIN in Pulse.")
                 await channel.json({"op": "paired", "token": token})
-                self.status("pair", "Echo emparejado")
+                self.status("pair", "Echo paired")
                 return
-            name = self.identity.authenticate(msg.get("token"))
-            if msg.get("op") != "start" or not name:
-                raise ValueError("Este Mac necesita emparejarse con Pulse.")
-            if self.active:
-                raise ValueError("Pulse ya tiene una sesión. Puedes desconectarla desde Windows.")
+            token = msg.get("token")
+            if msg.get("op") == "files":
+                files = self.files
+                if files is None or not self.identity.authenticate(token):
+                    raise TransferError("File clipboard is unavailable for this desktop session.")
+                await files.attach(token, msg.get("session"), reader, channel, read_frame)
+                return
+            if msg.get("op") == "capabilities":
+                if not self.identity.authenticate(token):
+                    raise PairingRequired("Pair this Mac with Pulse first.")
+                await channel.json(await asyncio.to_thread(video.capabilities))
+                # The client can close here or start once on this authenticated TLS connection.
+                kind, msg = await asyncio.wait_for(read_frame(reader), 12)
+                if kind != b"J":
+                    raise ValueError("Expected a start request.")
+            token = msg.get("token", token)
+            name = self.identity.authenticate(token)
+            if msg.get("op") != "start":
+                raise ValueError("Pair this Mac with Pulse first.")
+            if not name:
+                raise PairingRequired("Pair this Mac with Pulse first.")
+            if self.stopping:
+                raise ValueError("Pulse is shutting down.")
+            if self.active is not None:
+                raise ValueError("Pulse already has an active session. You can disconnect it from Windows.")
             profile = msg.get("profile", "retina")
             rate = msg.get("bitrate", 40)
-            if profile not in ("retina", "panel", "4k", "desktop") or type(rate) is not int or not 5 <= rate <= 80:
-                raise ValueError("Perfil o bitrate no admitido.")
+            if type(rate) is not int or not 5 <= rate <= 80:
+                raise ValueError("Unsupported profile or bitrate.")
+            capture = video.VideoSession(profile=profile, bitrate_mbps=rate,
+                                         width=msg.get("width"), height=msg.get("height"),
+                                         local_cursor=msg.get("local_cursor") is True)
             self.active = writer
-            self.status("state", f"Preparando el escritorio para {name}…")
-            await self.stream(reader, channel, profile, rate, name, msg.get("clipboard") is True)
+            self._stop_active, self._released = asyncio.Event(), asyncio.Event()
+            self.status("state", f"Preparing the desktop for {name}…")
+            await self.stream(reader, channel, capture, name, msg.get("clipboard") is True,
+                              token if msg.get("file_clipboard") is True else None)
         except (ConnectionError, asyncio.IncompleteReadError, asyncio.CancelledError):
             pass
         except Exception as exc:
             error = str(exc)[:400] or type(exc).__name__
             if self.active is writer:
                 self.status("notice", error)
+            reply = {"op": "error", "message": error}
+            if isinstance(exc, PairingRequired):
+                reply["code"] = "pairing_required"
             with contextlib.suppress(Exception):
-                await channel.json({"op": "error", "message": error})
+                await channel.json(reply)
         finally:
             if self.active is writer:
                 self.active = None
-                self.status("state", "Listo para conectar")
+                self._stop_active = None
+                self._released.set()
+                self._released = None
+                self.status("state", "Ready to connect")
             self.clients.discard(writer)
             writer.close()
             with contextlib.suppress(Exception):
                 await asyncio.wait_for(writer.wait_closed(), 2)
 
-    async def stream(self, reader, channel, profile, rate, name, share_clipboard):
+    async def stream(self, reader, channel, capture, name, share_clipboard, file_token=None):
         import audio_io
-        import video
-        from win_io import InputSession
-        capture = video.VideoSession(profile=profile, bitrate_mbps=rate)
         input_session = None
         mic = None
         jobs = []
         audio_stop = threading.Event()
         loop = asyncio.get_running_loop()
         audio_future = None
+        cursor = None
+        cursor_state = None
+
+        async def cursor_loop():
+            nonlocal cursor_state
+            while True:
+                await asyncio.sleep(1 / 30)
+                current = cursor.read()
+                if current is not None and current != cursor_state:
+                    await channel.json({"op": "cursor", "shape": current[0], "visible": current[1]})
+                    cursor_state = current
 
         async def video_loop():
             while True:
                 chunk = await asyncio.to_thread(capture.read, 32768)
                 if not chunk:
-                    raise RuntimeError("La captura terminó. Reconecta Echo al escritorio activo.")
+                    raise RuntimeError("Capture stopped. Reconnect Echo to the active desktop.")
                 await channel.send(b"V", chunk)
 
         def desktop_audio():
@@ -148,14 +201,14 @@ class Server:
                             future.result(timeout=7)
             except Exception as exc:
                 if not audio_stop.is_set():
-                    message = "Audio del PC: " + str(exc)[:180]
+                    message = "PC audio: " + str(exc)[:180]
                     self.status("notice", message)
                     asyncio.run_coroutine_threadsafe(channel.json({"op": "warning", "message": message}), loop)
 
         async def clipboard_loop():
             while True:
                 await asyncio.sleep(.12)
-                text = input_session.poll_clipboard()
+                text = await asyncio.to_thread(input_session.poll_clipboard)
                 if text is not None and len(text.encode("utf-8")) <= 500000:
                     await channel.json({"type": "clip", "text": text})
 
@@ -166,7 +219,7 @@ class Server:
                 if kind == b"M":
                     if mic is not None:
                         if len(msg) % 2:
-                            raise ValueError("Paquete PCM incompleto.")
+                            raise ValueError("Incomplete PCM packet.")
                         mic.write(msg)
                     continue
                 if msg.get("op") == "stop":
@@ -180,12 +233,12 @@ class Server:
                             self.status("mic", str(device.name))
                             await channel.json({"op":"mic_state", "enabled":True, "endpoint":str(device.name)})
                         except Exception as exc:
-                            await channel.json({"op": "warning", "message": "Micrófono: " + str(exc)[:220]})
+                            await channel.json({"op": "warning", "message": "Microphone: " + str(exc)[:220]})
                             await channel.json({"op":"mic_state", "enabled":False})
                     elif msg.get("enabled") is False and mic is not None:
                         mic.close()
                         mic = None
-                        self.status("mic", "Apagado")
+                        self.status("mic", "Off")
                         await channel.json({"op":"mic_state", "enabled":False})
                     continue
                 action = msg.get("type")
@@ -193,26 +246,44 @@ class Server:
                     continue
                 if action in ("clip", "text") and (not isinstance(msg.get("text"), str)
                                                    or len(msg["text"].encode("utf-8")) > 500000):
-                    raise ValueError("Texto demasiado largo.")
-                if action in ("key", "text", "pointer", "button", "scroll", "clip", "release"):
+                    raise ValueError("Text is too long.")
+                if action == "clip":
+                    await asyncio.to_thread(input_session.handle, msg)
+                elif action in ("key", "text", "pointer", "button", "scroll", "release"):
                     input_session.handle(msg)
 
         try:
+            if capture.local_cursor:
+                from win_io import CursorShape
+                cursor = CursorShape()
+                cursor_state = cursor.read()
+                capture.local_cursor = cursor_state is not None
             await asyncio.to_thread(capture.__enter__)
+            if self._stop_active.is_set():
+                return
+            from win_io import InputSession
             input_session = InputSession(capture.rect)
             info = dict(capture.info)
             width, height = capture.rect[2:4]
             info.update({"op":"ready", "width":info.get("width", width), "height":info.get("height", height),
                          "fps":60, "codec":"h264", "audio_rate":48000})
+            if file_token is not None:
+                cache = self.identity.folder.parent / "FileClipboard"
+                self.files = FileSession(file_token, input_session.clipboard, cache, self.status)
+                info.update(file_clipboard=1, file_session=self.files.nonce)
             await channel.json(info)
-            self.status("state", f"{name} conectado · {info['width']} × {info['height']}")
+            if capture.local_cursor:
+                await channel.json({"op": "cursor", "shape": cursor_state[0], "visible": cursor_state[1]})
+            self.status("state", f"{name} connected · {info['width']} × {info['height']}")
             output_name = str(info.get("device_name", "")).rsplit("\\", 1)[-1]
-            capture_path = str(info.get("backend", "Captura activa")).upper()
+            capture_path = str(info.get("backend", "Capturing")).upper()
             display_label = f"{output_name} · {info['refresh']} Hz · {capture_path}" if output_name else capture_path
             self.status("capture", display_label)
-            jobs = [asyncio.create_task(f()) for f in (controls, video_loop)]
+            jobs = [asyncio.create_task(f()) for f in (controls, video_loop, self._stop_active.wait)]
             if share_clipboard:
                 jobs.append(asyncio.create_task(clipboard_loop()))
+            if capture.local_cursor:
+                jobs.append(asyncio.create_task(cursor_loop()))
             audio_future = loop.run_in_executor(None, desktop_audio)
             done, _ = await asyncio.wait(jobs, return_when=asyncio.FIRST_COMPLETED)
             for task in done:
@@ -221,6 +292,10 @@ class Server:
             audio_stop.set()
             for task in jobs:
                 task.cancel()
+            file_close = None
+            if self.files is not None:
+                files, self.files = self.files, None
+                file_close = asyncio.create_task(files.close())
             if jobs:
                 await asyncio.gather(*jobs, return_exceptions=True)
             if input_session is not None:
@@ -232,6 +307,8 @@ class Server:
             await asyncio.to_thread(capture.close)
             if audio_future is not None:
                 with contextlib.suppress(Exception):
-                    await asyncio.wait_for(asyncio.shield(audio_future), 8)
-            self.status("mic", "Apagado")
-            self.status("capture", "En espera")
+                    await asyncio.shield(audio_future)
+            if file_close is not None:
+                await file_close
+            self.status("mic", "Off")
+            self.status("capture", "Idle")

@@ -7,6 +7,7 @@
 #include <cwctype>
 #include <iostream>
 #include <iomanip>
+#include <set>
 #include <sstream>
 #include <stdexcept>
 #include <string>
@@ -21,16 +22,16 @@ static Layout getLayout(UINT32 flags) {
     for (int attempt = 0; attempt < 4; ++attempt) {
         UINT32 paths = 0, modes = 0;
         if (GetDisplayConfigBufferSizes(flags, &paths, &modes) != ERROR_SUCCESS)
-            throw std::runtime_error("Windows no permite consultar la topologia de pantallas.");
+            throw std::runtime_error("Windows could not query the display topology.");
         Layout result{std::vector<Path>(paths), std::vector<Mode>(modes)};
         LONG rc = QueryDisplayConfig(flags, &paths, result.paths.data(), &modes, result.modes.data(), nullptr);
         if (rc == ERROR_INSUFFICIENT_BUFFER) continue;
-        if (rc != ERROR_SUCCESS) throw std::runtime_error("Fallo al leer la configuracion de pantallas.");
+        if (rc != ERROR_SUCCESS) throw std::runtime_error("Windows could not read the display configuration.");
         result.paths.resize(paths);
         result.modes.resize(modes);
         return result;
     }
-    throw std::runtime_error("La configuracion de pantallas esta cambiando.");
+    throw std::runtime_error("The display configuration is changing. Try again in a moment.");
 }
 
 static std::wstring targetId(const Path& path) {
@@ -52,6 +53,35 @@ static std::wstring sourceName(const Path& path) {
 
 static bool isVirtual(const Path& path) {
     return targetId(path).find(L"#mtt1337#") != std::wstring::npos;
+}
+
+static bool validSize(DWORD width, DWORD height) {
+    return width >= 320 && height >= 200 && width <= 4096 && height <= 4096
+        && width % 2 == 0 && height % 2 == 0 && width * height <= 8294400;
+}
+
+static DWORD dimension(const wchar_t* text) {
+    DWORD value = 0;
+    for (; *text; ++text) {
+        if (*text < L'0' || *text > L'9') return 0;
+        value = value * 10 + (*text - L'0');
+        if (value > 4096) return 0;
+    }
+    return value;
+}
+
+using Sizes = std::set<std::pair<DWORD, DWORD>>;
+static Sizes advertisedSizes(const std::wstring& name) {
+    Sizes result;
+    if (name.empty()) return result;
+    DEVMODEW dm{};
+    dm.dmSize = sizeof(dm);
+    for (DWORD i = 0; EnumDisplaySettingsW(name.c_str(), i, &dm); ++i) {
+        if (dm.dmDisplayFrequency == 60 && dm.dmBitsPerPel == 32 && !(dm.dmDisplayFlags & DM_INTERLACED)
+            && validSize(dm.dmPelsWidth, dm.dmPelsHeight))
+            result.emplace(dm.dmPelsWidth, dm.dmPelsHeight);
+    }
+    return result;
 }
 
 static bool remoteSession() {
@@ -87,7 +117,7 @@ public:
         if (rc != ERROR_SUCCESS) {
             // No Pulse change is saved to the display database. Fall back to the user's saved topology.
             rc = SetDisplayConfig(0, nullptr, 0, nullptr, SDC_APPLY | SDC_USE_DATABASE_CURRENT);
-            if (rc != ERROR_SUCCESS) std::cerr << "No se pudo recuperar la topologia anterior: " << rc << std::endl;
+            if (rc != ERROR_SUCCESS) std::cerr << "Could not restore the previous display topology. Windows error " << rc << std::endl;
         }
     }
 };
@@ -96,7 +126,7 @@ static DEVMODEW current(const std::wstring& name) {
     DEVMODEW mode{};
     mode.dmSize = sizeof(mode);
     if (!EnumDisplaySettingsW(name.c_str(), ENUM_CURRENT_SETTINGS, &mode))
-        throw std::runtime_error("Windows no ha publicado un modo activo para la pantalla seleccionada.");
+        throw std::runtime_error("Windows has no active mode for the selected display.");
     return mode;
 }
 
@@ -105,8 +135,35 @@ static std::wstring primaryName() {
     HMONITOR handle = MonitorFromPoint(origin, MONITOR_DEFAULTTOPRIMARY);
     MONITORINFOEXW info{};
     info.cbSize = sizeof(info);
-    if (!GetMonitorInfoW(handle, &info)) throw std::runtime_error("Esta sesion no tiene un escritorio interactivo activo.");
+    if (!GetMonitorInfoW(handle, &info)) throw std::runtime_error("This session has no active interactive desktop.");
     return info.szDevice;
+}
+
+static void listModes() {
+    Sizes sizes;
+    if (!remoteSession()) {
+        try {
+            for (const auto& p : getLayout(QDC_ONLY_ACTIVE_PATHS).paths) {
+                if (!isVirtual(p)) continue;
+                sizes = advertisedSizes(sourceName(p));
+                if (!sizes.empty()) break;
+            }
+        } catch (const std::runtime_error&) {
+            // A locked or changing session cannot currently advertise match capabilities.
+        }
+    }
+    if (sizes.empty()) {
+        std::wcout << L"null" << std::endl;
+        return;
+    }
+    std::wcout << L"[";
+    bool first = true;
+    for (const auto& [width, height] : sizes) {
+        if (!first) std::wcout << L",";
+        std::wcout << L"{\"width\":" << width << L",\"height\":" << height << L"}";
+        first = false;
+    }
+    std::wcout << L"]" << std::endl;
 }
 
 // Let CCD compute target timings from a complete desktop surface and a legal refresh request.
@@ -176,14 +233,14 @@ static std::wstring waitForVirtual(const std::wstring& target, DWORD width, DWOR
     return L"";
 }
 
-static std::wstring activateVirtual(Restore& restore, DWORD width, DWORD height) {
+static std::wstring activateVirtual(Restore& restore, DWORD width, DWORD height, bool match, bool validateOnly) {
     restore.snap = getLayout(QDC_ONLY_ACTIVE_PATHS);
     Layout all = getLayout(QDC_ALL_PATHS);
     std::vector<Path> candidates;
     for (const Path& p : all.paths)
         if (p.targetInfo.targetAvailable && isVirtual(p)) candidates.push_back(p);
     if (candidates.empty())
-        throw std::runtime_error("No hay un monitor Virtual Display Driver MTT1337 disponible en la consola. Instala o activa el VDD de Pulse; tambien puedes usar el perfil desktop.");
+        throw std::runtime_error("The MTT1337 virtual monitor is unavailable on the Windows console. Install or enable the virtual display driver, or choose the desktop profile.");
     // Prefer the currently attached path. Some GPUs expose multiple possible routes to one target.
     std::stable_sort(candidates.begin(), candidates.end(), [](const Path& a, const Path& b) {
         return !!(a.flags & DISPLAYCONFIG_PATH_ACTIVE) > !!(b.flags & DISPLAYCONFIG_PATH_ACTIVE);
@@ -191,7 +248,7 @@ static std::wstring activateVirtual(Restore& restore, DWORD width, DWORD height)
     if (restore.snap.paths.size() == 1 && isVirtual(restore.snap.paths.front())) {
         auto name = sourceName(restore.snap.paths.front());
         auto before = current(name);
-        if (before.dmPelsWidth == width && before.dmPelsHeight == height && before.dmDisplayFrequency == 60) return name;
+        if (!validateOnly && before.dmPelsWidth == width && before.dmPelsHeight == height && before.dmDisplayFrequency == 60) return name;
     }
     LONG lastError = ERROR_BAD_CONFIGURATION;
     for (bool extend : {false, true}) {
@@ -203,8 +260,10 @@ static std::wstring activateVirtual(Restore& restore, DWORD width, DWORD height)
                 if (state.paths.size() == 1) continue;
             }
             for (UINT32 adjust : {0u, static_cast<UINT32>(SDC_ALLOW_CHANGES)}) {
+                if (match && adjust) break;
                 lastError = setLayout(state, SDC_VALIDATE | adjust);
                 if (lastError != ERROR_SUCCESS) continue;
+                if (validateOnly) return L"";
                 lastError = apply(state, adjust);
                 if (lastError != ERROR_SUCCESS) continue;
                 restore.armed = true;
@@ -214,8 +273,23 @@ static std::wstring activateVirtual(Restore& restore, DWORD width, DWORD height)
             }
         }
     }
-    throw std::runtime_error("El monitor MTT1337 no activo " + std::to_string(width) + "x"
-        + std::to_string(height) + " a 60 Hz en consola (CCD " + std::to_string(lastError) + ").");
+    std::string size = std::to_string(width) + "x" + std::to_string(height);
+    throw std::runtime_error("The MTT1337 monitor could not activate " + size
+        + " at 60 Hz on the Windows console (CCD " + std::to_string(lastError) + ")."
+        + (match ? " Choose a mode from list-modes, or run monitor\\Configure-Modes.ps1 -Mode " + size
+                 + " and reload the driver while Echo is disconnected." : ""));
+}
+
+static bool exactCcdMode(const Layout& layout, const Path& path, DWORD width, DWORD height) {
+    if (path.sourceInfo.modeInfoIdx >= layout.modes.size() || path.targetInfo.modeInfoIdx >= layout.modes.size()) return false;
+    const auto& src = layout.modes[path.sourceInfo.modeInfoIdx];
+    const auto& dst = layout.modes[path.targetInfo.modeInfoIdx];
+    if (src.infoType != DISPLAYCONFIG_MODE_INFO_TYPE_SOURCE || dst.infoType != DISPLAYCONFIG_MODE_INFO_TYPE_TARGET) return false;
+    const auto& signal = dst.targetMode.targetVideoSignalInfo;
+    return src.sourceMode.width == width && src.sourceMode.height == height
+        && src.sourceMode.position.x == 0 && src.sourceMode.position.y == 0
+        && signal.activeSize.cx == width && signal.activeSize.cy == height
+        && signal.vSyncFreq.Denominator && signal.vSyncFreq.Numerator == 60ull * signal.vSyncFreq.Denominator;
 }
 
 struct DxgiOutput { int adapter = -1, index = -1; RECT rect{}; std::wstring adapterName; };
@@ -253,19 +327,38 @@ static std::wstring quotedJson(const std::wstring& value) {
 
 int wmain(int argc, wchar_t** argv) {
     try {
-        if (argc != 2) throw std::runtime_error("Se necesita un perfil de pantalla.");
+        if (argc < 2) throw std::runtime_error("A display profile is required.");
         std::wstring profile = argv[1];
-        const bool probe = profile == L"probe-retina" || profile == L"probe-desktop";
-        if (!probe && profile != L"retina" && profile != L"panel" && profile != L"4k" && profile != L"desktop")
-            throw std::runtime_error("Perfil de pantalla desconocido.");
+        const bool validateOnly = profile == L"validate-match";
+        const bool match = profile == L"match" || validateOnly;
+        DWORD width = profile == L"4k" ? 3840 : 2560;
+        DWORD height = profile == L"4k" ? 2160 : (profile == L"panel" ? 1664 : 1600);
+        if (match) {
+            if (argc != 4) throw std::runtime_error("Usage: match WIDTH HEIGHT");
+            width = dimension(argv[2]);
+            height = dimension(argv[3]);
+            if (!validSize(width, height))
+                throw std::runtime_error("The match profile requires even integers. Width must be 320 to 4096, height 200 to 4096, with at most 8294400 pixels.");
+        } else if (argc != 2) throw std::runtime_error("This display profile takes no additional arguments.");
         SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
+        if (profile == L"list-modes") {
+            listModes();
+            return 0;
+        }
+        const bool probe = profile == L"probe-retina" || profile == L"probe-desktop";
+        if (!probe && !match && profile != L"retina" && profile != L"panel" && profile != L"4k" && profile != L"desktop")
+            throw std::runtime_error("Unknown display profile.");
         const bool remote = remoteSession();
+        if (match && remote) throw std::runtime_error("The match profile requires the MTT1337 monitor on the local console. Disconnect Windows App and return to the console.");
         Restore restore;
         const bool requestVirtual = profile != L"desktop" && profile != L"probe-desktop" && !remote;
         std::wstring name = requestVirtual && !probe
-            ? activateVirtual(restore, profile == L"4k" ? 3840 : 2560,
-                              profile == L"4k" ? 2160 : (profile == L"panel" ? 1664 : 1600))
+            ? activateVirtual(restore, width, height, match, validateOnly)
             : primaryName();
+        if (validateOnly) {
+            std::wcout << L"{\"valid\":true,\"width\":" << width << L",\"height\":" << height << L",\"refresh\":60}" << std::endl;
+            return 0;
+        }
         std::wstring target;
         bool isVdd = false;
         size_t activePaths = 0;
@@ -277,10 +370,12 @@ int wmain(int argc, wchar_t** argv) {
                     name = sourceName(p);
                     target = targetId(p);
                     isVdd = isVirtual(p);
+                    if (match && (!isVdd || !exactCcdMode(live, p, width, height)))
+                        throw std::runtime_error("Windows CCD could not verify the requested resolution at 60 Hz on the MTT1337 monitor.");
                     break;
                 }
             }
-            if (requestVirtual && !isVdd) throw std::runtime_error("El monitor MTT1337 no esta activo.");
+            if (requestVirtual && !isVdd) throw std::runtime_error("The MTT1337 monitor is inactive.");
         }
         if (target.empty()) target = L"gdi:" + name;
         auto mode = current(name);
@@ -289,6 +384,11 @@ int wmain(int argc, wchar_t** argv) {
             out = dxgiOutput(name);
             if (out.adapter < 0) Sleep(100);
         }
+        if (match && (out.adapter < 0 || mode.dmPelsWidth != width || mode.dmPelsHeight != height
+            || mode.dmPosition.x || mode.dmPosition.y || mode.dmDisplayFrequency != 60 || primaryName() != name
+            || out.rect.left || out.rect.top || out.rect.right != static_cast<LONG>(width)
+            || out.rect.bottom != static_cast<LONG>(height)))
+            throw std::runtime_error("GDI and DXGI could not verify the requested MTT1337 desktop at 60 Hz.");
         std::wcout << L"{\"x\":" << mode.dmPosition.x << L",\"y\":" << mode.dmPosition.y
             << L",\"width\":" << mode.dmPelsWidth << L",\"height\":" << mode.dmPelsHeight
             << L",\"refresh\":" << mode.dmDisplayFrequency << L",\"adapter\":" << out.adapter

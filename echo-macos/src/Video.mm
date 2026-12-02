@@ -2,12 +2,13 @@
 #import <VideoToolbox/VideoToolbox.h>
 #import <CoreImage/CoreImage.h>
 #import <QuartzCore/CAMetalLayer.h>
+#import <QuartzCore/CABase.h>
 #import <arpa/inet.h>
 #include <memory>
 #include <atomic>
-#include <deque>
 #include <mutex>
 #include "TransportStream.hpp"
+#include "InputLatency.hpp"
 
 @interface EchoVideo()
 - (void)gotPixel:(CVImageBufferRef)pixel;
@@ -22,9 +23,17 @@ static void decoded(void *ctx,void *,OSStatus status,VTDecodeInfoFlags,CVImageBu
     VTDecompressionSessionRef _decoder;
     CMVideoFormatDescriptionRef _format;
     std::vector<uint8_t> _sps,_pps;
-    std::deque<CVImageBufferRef> _pendingFrames;
+    CVPixelBufferRef _latestFrame;
+    LatencyMarker _latestMarker;
+    std::unique_ptr<InputLatencyRun> _latencyRun;
+    uint64_t _latencyGeneration;
     CGSize _decodedSize;
-    BOOL _prefill;
+    __weak MTKView *_view;
+    CAMetalLayer *_layer;
+    dispatch_queue_t _renderer;
+    BOOL _visible, _drawQueued, _stopped;
+    uint64_t _nextSubmission, _inFlight;
+    double _submittedAt;
     std::atomic<uint64_t> _received,_decoded,_presented;
     id<MTLCommandQueue> _queue;
     CIContext *_ci;
@@ -34,13 +43,21 @@ static void decoded(void *ctx,void *,OSStatus status,VTDecodeInfoFlags,CVImageBu
 - (instancetype)initWithView:(MTKView *)view {
     if((self=[super init])) {
         _received=0; _decoded=0; _presented=0; _waitingForIDR=YES;
-        _prefill=YES;
+        _view=view;
         view.device=MTLCreateSystemDefaultDevice();
         _queue=[view.device newCommandQueue];
         if(!_queue) return nil;
         view.framebufferOnly=NO; view.colorPixelFormat=MTLPixelFormatBGRA8Unorm;
-        view.preferredFramesPerSecond=60; view.paused=NO; view.enableSetNeedsDisplay=NO;
+        // The stream itself supplies the frame clock. Drawing only on a second,
+        // independent 60 Hz tick loses frames on both sides of a jittery arrival.
+        view.paused=YES; view.enableSetNeedsDisplay=NO;
         view.autoResizeDrawable=YES; view.delegate=self;
+        _layer=(CAMetalLayer *)view.layer;
+        if(![_layer isKindOfClass:CAMetalLayer.class]) return nil;
+        _layer.displaySyncEnabled=YES;
+        _renderer=dispatch_queue_create("Echo.video.render",dispatch_queue_attr_make_with_qos_class(
+            DISPATCH_QUEUE_SERIAL,QOS_CLASS_USER_INTERACTIVE,0));
+        _visible=(view.window.occlusionState&NSWindowOcclusionStateVisible)!=0;
         _color=CGColorSpaceCreateWithName(kCGColorSpaceSRGB);
         view.colorspace=_color;
         // The host sends an 8-bit SDR desktop. Resample its sRGB code values so
@@ -52,6 +69,13 @@ static void decoded(void *ctx,void *,OSStatus status,VTDecodeInfoFlags,CVImageBu
         }];
         __weak EchoVideo *weakSelf=self;
         _ts=std::make_unique<TransportStream>([weakSelf](const auto &picture){[weakSelf picture:picture];});
+        NSNotificationCenter *center=NSNotificationCenter.defaultCenter;
+        [center addObserver:self selector:@selector(endHiddenMeasurement:)
+                       name:NSApplicationDidResignActiveNotification object:NSApp];
+        [center addObserver:self selector:@selector(endHiddenMeasurement:)
+                       name:NSWindowDidMiniaturizeNotification object:view.window];
+        [center addObserver:self selector:@selector(visibilityChanged:)
+                       name:NSWindowDidChangeOcclusionStateNotification object:view.window];
     }
     return self;
 }
@@ -78,7 +102,7 @@ static void decoded(void *ctx,void *,OSStatus status,VTDecodeInfoFlags,CVImageBu
     VTDecompressionOutputCallbackRecord callback={decoded,(__bridge void *)self};
     status=VTDecompressionSessionCreate(kCFAllocatorDefault,_format,(__bridge CFDictionaryRef)spec,
                                         (__bridge CFDictionaryRef)attrs,&callback,&_decoder);
-    if(status) { [self clearDecoder]; [self notify:[NSString stringWithFormat:@"VideoToolbox no pudo abrir H.264 por hardware (%d).",(int)status]]; return NO; }
+    if(status) { [self clearDecoder]; [self notify:[NSString stringWithFormat:@"VideoToolbox could not start hardware H.264 decoding (%d).",(int)status]]; return NO; }
     VTSessionSetProperty(_decoder,kVTDecompressionPropertyKey_RealTime,kCFBooleanTrue);
     return YES;
 }
@@ -118,6 +142,7 @@ static void decoded(void *ctx,void *,OSStatus status,VTDecodeInfoFlags,CVImageBu
     if(status) { [self clearDecoder]; }
 }
 - (void)gotPixel:(CVImageBufferRef)pixel {
+    double decodedAt=CACurrentMediaTime();
     // H.273 matrices 5 and 6 use the same coefficients. Core Image recognizes
     // ITU_R_601_4 (6), but falls back to HD coefficients for VideoToolbox's #5.
     CFStringRef matrix=(CFStringRef)CVBufferCopyAttachment(pixel,kCVImageBufferYCbCrMatrixKey,nullptr);
@@ -128,30 +153,82 @@ static void decoded(void *ctx,void *,OSStatus status,VTDecodeInfoFlags,CVImageBu
         CFRelease(matrix);
     }
     @synchronized(self) {
-        // Keep short arrival bursts, with at most five refresh intervals of queued latency at 60 Hz.
-        if(_pendingFrames.size()>=6) {
-            CVPixelBufferRelease(_pendingFrames.front());
-            _pendingFrames.pop_front();
+        if(_stopped) return;
+        LatencyMarker marker;
+        if(_latencyRun) {
+            bool hadChart=_latencyRun->hasChart();
+            marker={readLatencyChart(pixel),decodedAt};
+            if(hadChart && marker.center==ChartCenter::absent) {
+                _latencyRun.reset();
+                [self reportLatency:@"The test chart left the desktop. Measurement stopped."];
+            } else {
+                _latencyRun->decoded(marker);
+                if(!hadChart && _latencyRun->hasChart()) [self reportLatency:_latencyRun->progress()];
+            }
+        }
+        if(_latestFrame) CVPixelBufferRelease(_latestFrame);
+        _latestFrame=nullptr;
+        if(_latencyRun && _latencyRun->usesFifo()) {
+            _latencyRun->enqueue(pixel,marker);
+        } else {
+            // Normal desktop playback always shows the newest input response.
+            _latestFrame=CVPixelBufferRetain(pixel);
+            _latestMarker=marker;
         }
         _decodedSize=CGSizeMake(CVPixelBufferGetWidth(pixel),CVPixelBufferGetHeight(pixel));
-        _pendingFrames.push_back(CVPixelBufferRetain(pixel));
         ++_decoded;
+        [self scheduleRenderLockedAt:decodedAt];
     }
 }
 - (CGSize)decodedSize { @synchronized(self) { return _decodedSize; } }
 - (void)mtkView:(MTKView *)view drawableSizeWillChange:(CGSize)size {}
 - (void)drawInMTKView:(MTKView *)view {
-    CVImageBufferRef pixel=nullptr;
+    @synchronized(self) { [self scheduleRenderLockedAt:CACurrentMediaTime()]; }
+}
+- (void)visibilityChanged:(NSNotification *)notification {
+    NSWindow *window=_view.window;
+    if(notification.object!=window) return;
     @synchronized(self) {
-        if(_pendingFrames.empty()) { _prefill=YES; return; }
-        if(_prefill && _pendingFrames.size()==1) { _prefill=NO; return; }
-        _prefill=NO;
-        pixel=_pendingFrames.front();
-        _pendingFrames.pop_front();
+        _visible=(window.occlusionState&NSWindowOcclusionStateVisible)!=0;
+        if(_visible) [self scheduleRenderLockedAt:CACurrentMediaTime()];
+        else _inFlight=0;
     }
-    if(!pixel) return;
-    id<CAMetalDrawable> drawable=view.currentDrawable;
-    if(!drawable) {CVPixelBufferRelease(pixel); return;}
+}
+// Call under @synchronized(self). There is one Metal submission and one
+// replaceable decoded frame. A hidden or skipped drawable may have no callback.
+- (void)scheduleRenderLockedAt:(double)now {
+    if(_stopped || !_visible || _drawQueued ||
+       (!_latestFrame && !(_latencyRun && _latencyRun->usesFifo()))) return;
+    if(_inFlight && now-_submittedAt<.10) return;
+    _drawQueued=YES;
+    __weak EchoVideo *weakSelf=self;
+    dispatch_async(_renderer,^{ @autoreleasepool { [weakSelf renderAvailableFrame]; } });
+}
+- (void)finishSubmission:(uint64_t)submission {
+    @synchronized(self) {
+        if(_inFlight!=submission) return;
+        _inFlight=0;
+        [self scheduleRenderLockedAt:CACurrentMediaTime()];
+    }
+}
+- (void)renderAvailableFrame {
+    CVImageBufferRef pixel=nullptr;
+    LatencyMarker marker;
+    uint64_t runID=0;
+    bool fifo=false;
+    // nextDrawable can wait for the compositor. Neither input nor decoding
+    // waits with it. Choose the frame only after the texture is available.
+    id<CAMetalDrawable> drawable=[_layer nextDrawable];
+    @synchronized(self) {
+        if(!drawable || !_visible || _stopped) { _drawQueued=NO; return; }
+        if(_latencyRun) {runID=_latencyGeneration;fifo=_latencyRun->usesFifo();}
+        if(fifo) {
+            pixel=_latencyRun->take(marker);
+        } else {
+            pixel=_latestFrame;_latestFrame=nullptr;marker=_latestMarker;
+        }
+        if(!pixel) { _drawQueued=NO; return; }
+    }
     CIImage *img=[CIImage imageWithCVPixelBuffer:pixel]; CVPixelBufferRelease(pixel);
     CGSize out=CGSizeMake(drawable.texture.width,drawable.texture.height);
     CGFloat scale=MIN(out.width/img.extent.size.width,out.height/img.extent.size.height);
@@ -161,26 +238,141 @@ static void decoded(void *ctx,void *,OSStatus status,VTDecodeInfoFlags,CVImageBu
                       withInputParameters:@{kCIInputScaleKey:@(scale),kCIInputAspectRatioKey:@1}];
     CGFloat x=round((out.width-scaled.extent.size.width)/2.0),y=round((out.height-scaled.extent.size.height)/2.0);
     scaled=[scaled imageByApplyingTransform:CGAffineTransformMakeTranslation(x,y)];
-    CIImage *composite=[scaled imageByCompositingOverImage:[CIImage imageWithColor:CIColor.blackColor]];
+    CGRect bounds=CGRectMake(0,0,out.width,out.height);
+    CIImage *composite=CGRectContainsRect(scaled.extent,bounds)
+        ? [scaled imageBySettingAlphaOneInExtent:bounds]
+        : [scaled imageByCompositingOverImage:[CIImage imageWithColor:CIColor.blackColor]];
     id<MTLCommandBuffer> commands=[_queue commandBuffer];
+    if(!commands) { @synchronized(self) { _drawQueued=NO; } return; }
     [_ci render:composite toMTLTexture:drawable.texture commandBuffer:commands
-         bounds:CGRectMake(0,0,out.width,out.height) colorSpace:_color];
+         bounds:bounds colorSpace:_color];
+    uint64_t submission=++_nextSubmission;
     __weak EchoVideo *weakSelf=self;
     [drawable addPresentedHandler:^(id<MTLDrawable> shown){
-        EchoVideo *strong=weakSelf; if(strong && shown.presentedTime>0) ++strong->_presented;
+        EchoVideo *strong=weakSelf;
+        if(strong && shown.presentedTime>0) {
+            ++strong->_presented;
+            if(runID) [strong latencyPresented:marker time:shown.presentedTime fifo:fifo generation:runID];
+        }
+        [strong finishSubmission:submission];
     }];
-    [commands presentDrawable:drawable]; [commands commit];
-}
-- (NSArray<NSNumber *> *)counts { return @[@(_received.load()),@(_decoded.load()),@(_presented.load())]; }
-- (void)stop {
-    std::lock_guard<std::mutex> lock(_decoderMutex);
-    _ts.reset(); [self clearDecoder];
+    [commands addCompletedHandler:^(id<MTLCommandBuffer> result){
+        if(result.status==MTLCommandBufferStatusError) [weakSelf finishSubmission:submission];
+    }];
     @synchronized(self) {
-        for(CVImageBufferRef frame : _pendingFrames) CVPixelBufferRelease(frame);
-        _pendingFrames.clear();
-        _decodedSize=CGSizeZero;
-        _prefill=YES;
+        _drawQueued=NO;
+        if(_stopped || !_visible) return;
+        _inFlight=submission;
+        _submittedAt=CACurrentMediaTime();
+        [commands presentDrawable:drawable]; [commands commit];
     }
 }
-- (void)dealloc { [self stop]; if(_color) CGColorSpaceRelease(_color); }
+- (NSArray<NSNumber *> *)counts { return @[@(_received.load()),@(_decoded.load()),@(_presented.load())]; }
+- (void)reportLatency:(NSString *)message {
+    void (^report)(NSString *)=self.latencyStatus;
+    if(report) dispatch_async(dispatch_get_main_queue(),^{ report(message); });
+}
+- (void)endHiddenMeasurement:(NSNotification *)notification {
+    if(notification.object!=NSApp && notification.object!=_view.window) return;
+    @synchronized(self) {
+        if(!_latencyRun) return;
+        _latencyRun.reset();
+        [self reportLatency:@"Echo left the foreground. Input latency measurement stopped."];
+    }
+}
+- (void)beginLatencyMeasurement {
+    uint64_t runID;
+    @synchronized(self) {
+        if(_latencyRun) {
+            _latencyRun.reset();
+            [self reportLatency:@"Input latency measurement canceled."];
+            return;
+        }
+        NSFileManager *files=NSFileManager.defaultManager;
+        NSURL *library=[files URLsForDirectory:NSLibraryDirectory inDomains:NSUserDomainMask].firstObject;
+        NSURL *folder=[library URLByAppendingPathComponent:@"Logs/Echo" isDirectory:YES];
+        NSURL *url=[folder URLByAppendingPathComponent:@"input-latency.csv"];
+        NSString *header=@"queue_policy,sample,input_to_decode_ms,input_to_display_ms\n";
+        NSError *error=nil;
+        NSFileHandle *file=nil;
+        if(folder && [files createDirectoryAtURL:folder withIntermediateDirectories:YES attributes:nil error:&error] &&
+           [header writeToURL:url atomically:YES encoding:NSUTF8StringEncoding error:&error])
+            file=[NSFileHandle fileHandleForWritingToURL:url error:&error];
+        if(!file || ![file seekToEndReturningOffset:nullptr error:&error]) {
+            [self reportLatency:@"Could not create the input latency log."];
+            return;
+        }
+        _latencyRun=std::make_unique<InputLatencyRun>(file);
+        runID=++_latencyGeneration;
+        [self reportLatency:@"Open LatencyChart on Windows. When the chart is detected, press F8 once per sample."];
+    }
+    __weak EchoVideo *weakSelf=self;
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW,180*NSEC_PER_SEC),dispatch_get_main_queue(),^{
+        EchoVideo *video=weakSelf;
+        if(!video) return;
+        @synchronized(video) {
+            if(video->_latencyRun && video->_latencyGeneration==runID) {
+                video->_latencyRun.reset();
+                [video reportLatency:@"Input latency measurement timed out."];
+            }
+        }
+    });
+}
+- (void)noteLatencyKeyDown {
+    const double now=CACurrentMediaTime();
+    uint64_t runID;
+    @synchronized(self) {
+        if(!_latencyRun) return;
+        if(!NSApp.isActive || !_view.window.isKeyWindow ||
+           !(_view.window.occlusionState&NSWindowOcclusionStateVisible)) {
+            [self reportLatency:@"Bring the Echo desktop to the front before measuring."];
+            return;
+        }
+        if(!_latencyRun->startKey(now)) {
+            [self reportLatency:@"Wait for the test square to settle, then press F8 once."];
+            return;
+        }
+        runID=_latencyGeneration;
+    }
+    __weak EchoVideo *weakSelf=self;
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW,3*NSEC_PER_SEC),dispatch_get_main_queue(),^{
+        EchoVideo *video=weakSelf;
+        if(!video) return;
+        @synchronized(video) {
+            if(video->_latencyRun && video->_latencyGeneration==runID && video->_latencyRun->pendingKey()==now) {
+                video->_latencyRun->abandonKey(CACurrentMediaTime());
+                [video reportLatency:@"No visible response to F8. Focus the Windows test chart and try again."];
+            }
+        }
+    });
+}
+- (void)latencyPresented:(LatencyMarker)marker time:(double)time fifo:(bool)fifo generation:(uint64_t)runID {
+    @synchronized(self) {
+        if(!_latencyRun || _latencyGeneration!=runID) return;
+        auto result=_latencyRun->presented(marker,time,fifo);
+        if(result==InputLatencyRun::Result::writeError) {
+            _latencyRun.reset();
+            [self reportLatency:@"Could not write the input latency log."];
+        } else if(result==InputLatencyRun::Result::recorded) {
+            [self reportLatency:_latencyRun->progress()];
+            if(_latencyRun->complete()) _latencyRun.reset();
+        }
+    }
+}
+- (void)stop {
+    std::lock_guard<std::mutex> lock(_decoderMutex);
+    @synchronized(self) {
+        _stopped=YES; _inFlight=0;
+        _latencyRun.reset();
+        if(_latestFrame) CVPixelBufferRelease(_latestFrame);
+        _latestFrame=nullptr;
+        _decodedSize=CGSizeZero;
+    }
+    _ts.reset(); [self clearDecoder];
+}
+- (void)dealloc {
+    [NSNotificationCenter.defaultCenter removeObserver:self];
+    [self stop];
+    if(_color) CGColorSpaceRelease(_color);
+}
 @end

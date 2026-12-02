@@ -29,12 +29,41 @@ static NSUInteger deviceModifier(unsigned k) {
     NSMutableDictionary<NSNumber*,NSNumber*> *_keys;
     NSMutableSet<NSString*> *_buttons;
     NSAttributedString *_marked;
-    BOOL _physical;
+    BOOL _physical, _deferredV;
     NSTrackingArea *_tracking;
+    NSCursor *_remoteCursor,*_invisibleCursor;
     CGFloat _wheelX,_wheelY;
 }
 - (BOOL)acceptsFirstResponder { return YES; }
 - (BOOL)acceptsFirstMouse:(NSEvent *)event { return YES; }
+- (void)setRemoteCursorShape:(NSString *)shape visible:(BOOL)visible {
+    NSCursor *cursor=NSCursor.arrowCursor;
+    if(!visible) {
+        if(!_invisibleCursor) {
+            NSImage *blank=[NSImage imageWithSize:NSMakeSize(16,16) flipped:NO drawingHandler:^BOOL(NSRect rect) {
+                [NSColor.clearColor setFill];
+                NSRectFillUsingOperation(rect,NSCompositingOperationCopy);
+                return YES;
+            }];
+            _invisibleCursor=[[NSCursor alloc] initWithImage:blank hotSpot:NSZeroPoint];
+        }
+        cursor=_invisibleCursor;
+    } else if([shape isEqualToString:@"text"]) cursor=NSCursor.IBeamCursor;
+    else if([shape isEqualToString:@"hand"]) cursor=NSCursor.pointingHandCursor;
+    else if([shape isEqualToString:@"crosshair"]) cursor=NSCursor.crosshairCursor;
+    else if([shape isEqualToString:@"resize_h"]) cursor=NSCursor.resizeLeftRightCursor;
+    else if([shape isEqualToString:@"resize_v"]) cursor=NSCursor.resizeUpDownCursor;
+    else if([shape isEqualToString:@"forbidden"]) cursor=NSCursor.operationNotAllowedCursor;
+    if(_remoteCursor==cursor) return;
+    _remoteCursor=cursor;
+    [self.window invalidateCursorRectsForView:self];
+    NSPoint point=[self convertPoint:self.window.mouseLocationOutsideOfEventStream fromView:nil];
+    if(self.window.isKeyWindow && NSPointInRect(point,self.visibleRect)) [cursor set];
+}
+- (void)resetCursorRects {
+    [super resetCursorRects];
+    if(_remoteCursor) [self addCursorRect:self.visibleRect cursor:_remoteCursor];
+}
 - (void)updateTrackingAreas {
     [super updateTrackingAreas];
     if(_tracking) [self removeTrackingArea:_tracking];
@@ -63,7 +92,14 @@ static NSUInteger deviceModifier(unsigned k) {
     for(NSNumber *vk in [NSSet setWithArray:_keys.allValues?:@[]]) [self vk:vk.intValue down:NO];
     [_keys removeAllObjects]; [self unmarkText]; [self.inputContext discardMarkedText];
     for(NSString *button in _buttons) if(self.sendInput) self.sendInput(@{@"type":@"button",@"button":button,@"down":@NO});
-    [_buttons removeAllObjects];
+    [_buttons removeAllObjects]; _deferredV=NO;
+}
+- (void)sendClipboardPaste {
+    NSArray *held=_keys.allValues;
+    BOOL controlHeld=[held containsObject:@0xa2] || [held containsObject:@0xa3];
+    if(!controlHeld) [self vk:0xa2 down:YES];
+    [self vk:0x56 down:YES]; [self vk:0x56 down:NO];
+    if(!controlHeld) [self vk:0xa2 down:NO];
 }
 - (void)syncModifier:(NSEventModifierFlags)mask left:(unsigned)left right:(unsigned)right event:(NSEvent *)e {
     BOOL leftDown=(e.modifierFlags & deviceModifier(left))!=0;
@@ -89,6 +125,10 @@ static NSUInteger deviceModifier(unsigned k) {
         if(k==57 && _physical) { [self vk:0x14 down:YES]; [self vk:0x14 down:NO]; }
         return;
     }
+    if(k==9 && _deferredV) {
+        if(e.type==NSEventTypeKeyUp) _deferredV=NO;
+        return;
+    }
     if(e.type==NSEventTypeKeyUp) { [self hardware:k down:NO repeat:NO]; return; }
     if((e.modifierFlags & (NSEventModifierFlagControl|NSEventModifierFlagOption)) ==
        (NSEventModifierFlagControl|NSEventModifierFlagOption)) {
@@ -101,7 +141,10 @@ static NSUInteger deviceModifier(unsigned k) {
             return;
         }
     }
-    if(k==9 && (e.modifierFlags&NSEventModifierFlagCommand) && self.beforePaste) self.beforePaste();
+    NSEventModifierFlags chordFlags=NSEventModifierFlagCommand|NSEventModifierFlagControl|NSEventModifierFlagOption|NSEventModifierFlagShift;
+    if(k==9 && (e.modifierFlags&chordFlags)==NSEventModifierFlagCommand && self.beforePaste && self.beforePaste()) {
+        _deferredV=YES; return;
+    }
     BOOL chord=(e.modifierFlags&(NSEventModifierFlagCommand|NSEventModifierFlagControl|NX_DEVICERALTKEYMASK))!=0;
     int vk=virtualKey(k);
     BOOL special=vk==0x08||vk==0x09||vk==0x0d||vk==0x1b||

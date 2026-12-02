@@ -57,7 +57,7 @@ class DesktopAudio:
             self.channels = int(output["maxInputChannels"])
             self.name = output["name"]
             if not 1 <= self.channels <= 32:
-                raise RuntimeError("El dispositivo de salida no ofrece captura loopback.")
+                raise RuntimeError("The output device does not support loopback recording.")
             def capture(data, count, timing, flags):
                 if data:
                     try:
@@ -87,7 +87,7 @@ class DesktopAudio:
                 packet = self.packets.get(timeout=timeout)
             except queue.Empty:
                 if self.stream and not self.stream.is_active():
-                    raise RuntimeError("Se ha desconectado la salida de audio de Windows.")
+                    raise RuntimeError("The Windows audio output was disconnected.")
                 break
             pcm = stereo(packet, self.channels)
             if self.rate != RATE:
@@ -163,8 +163,8 @@ class MicrophoneSink:
             except sd.PortAudioError as exc:
                 errors.append(str(exc))
                 self.close()
-        message = "; ".join(errors) if errors else "No se ha localizado la pareja de dispositivos."
-        raise RuntimeError(f"El micrófono necesita Hi-Fi Cable o VB-CABLE en Windows. {message}")
+        message = "; ".join(errors) if errors else "Pulse could not find both ends of the virtual audio cable."
+        raise RuntimeError(f"To use the Mac microphone, install Hi-Fi Cable or VB-CABLE on Windows. {message}")
 
     def play(self, output, count, info, status):
         need = len(output)
@@ -177,9 +177,9 @@ class MicrophoneSink:
 
     def write(self, raw):
         if not self.stream:
-            raise RuntimeError("El receptor de micrófono está cerrado.")
+            raise RuntimeError("The microphone input is closed.")
         if len(raw) & 1 or len(raw) > RATE * 2:
-            raise ValueError("Bloque PCM de micrófono no válido.")
+            raise ValueError("Invalid microphone PCM block.")
         if self.rate != RATE:
             raw, self.rate_state = audioop.ratecv(raw, 2, 1, RATE, self.rate, self.rate_state)
         if self.channels == 2:

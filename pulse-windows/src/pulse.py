@@ -16,7 +16,7 @@ from tkinter import filedialog, messagebox
 from identity import Identity, PORT, atomic_write
 from transport import Server
 
-TITLE = "Pulse · Escritorio remoto"
+TITLE = "Pulse · Remote Desktop"
 BG, PANEL, TEXT, SOFT, ACCENT = "#0c151b", "#172830", "#ebf3f1", "#a9c2c6", "#78efe0"
 
 
@@ -32,7 +32,7 @@ def lan_address(preferred=None):
     proc = subprocess.run(["powershell.exe", "-NoLogo", "-NoProfile", "-NonInteractive", "-Command", cmd],
                           capture_output=True, text=True, timeout=15, creationflags=subprocess.CREATE_NO_WINDOW)
     if proc.returncode:
-        raise RuntimeError("Windows no pudo consultar los adaptadores de red con Get-NetIPConfiguration.")
+        raise RuntimeError("Windows could not list network adapters using Get-NetIPConfiguration.")
     for line in proc.stdout.splitlines():
         try:
             ip = ipaddress.IPv4Address(line.strip())
@@ -41,8 +41,8 @@ def lan_address(preferred=None):
         if not ip.is_loopback and not ip.is_link_local and (preferred is None or str(ip) == preferred):
             return str(ip)
     if preferred:
-        raise RuntimeError("La IPv4 solicitada no está activa en una red privada o de dominio.")
-    raise RuntimeError("No hay una IPv4 disponible en una red privada o de dominio. Revisa el perfil de red de Windows.")
+        raise RuntimeError("The requested IPv4 address is not active on a private or domain network.")
+    raise RuntimeError("No IPv4 address is available on a private or domain network. Check your network profile in Windows.")
 
 
 def current_session():
@@ -72,8 +72,8 @@ class Window:
         top = tk.Frame(layout, bg=BG)
         top.pack(fill="x")
         tk.Label(top, text="Pulse", bg=BG, fg=TEXT, font=("Segoe UI Semibold", 30)).pack(side="left")
-        tk.Label(top, text="ESCRITORIO DE WINDOWS", bg=BG, fg=SOFT, font=("Segoe UI", 9)).pack(side="right")
-        self.state = tk.StringVar(value="Iniciando…")
+        tk.Label(top, text="WINDOWS DESKTOP", bg=BG, fg=SOFT, font=("Segoe UI", 9)).pack(side="right")
+        self.state = tk.StringVar(value="Starting…")
         tk.Label(layout, textvariable=self.state, anchor="w", bg=BG, fg=ACCENT,
                  font=("Segoe UI", 12)).pack(fill="x", pady=(0, 14))
         card = tk.Frame(layout, bg=PANEL, padx=16, pady=11)
@@ -83,13 +83,13 @@ class Window:
             line.pack(fill="x", pady=3)
             tk.Label(line, text=caption, bg=PANEL, fg=SOFT, font=("Segoe UI", 10)).pack(side="left")
             tk.Label(line, textvariable=value, bg=PANEL, fg=TEXT, font=("Segoe UI Semibold", 10)).pack(side="right")
-        self.capture = tk.StringVar(value="En espera")
-        self.mic = tk.StringVar(value="Apagado")
+        self.capture = tk.StringVar(value="Idle")
+        self.mic = tk.StringVar(value="Off")
         self.device = tk.StringVar(value="—")
-        row("Dirección de Pulse", tk.StringVar(value=f"{address} · TCP {PORT}"))
-        row("Pantalla", self.capture)
-        row("Micrófono de Echo", self.mic)
-        row("Equipos emparejados", self.device)
+        row("Pulse address", tk.StringVar(value=f"{address} · TCP {PORT}"))
+        row("Display", self.capture)
+        row("Echo microphone", self.mic)
+        row("Paired devices", self.device)
         controls = tk.Frame(layout, bg=BG)
         controls.pack(fill="x", pady=(15, 3))
         def button(frame, label, action, major=False):
@@ -99,17 +99,17 @@ class Window:
                           padx=11, pady=6, cursor="hand2")
             b.pack(side="left", padx=(0, 8), pady=3)
             return b
-        self.pair_button = button(controls, "Emparejar Mac", self.pair, True)
-        button(controls, "Exportar host.json", self.export)
-        button(controls, "Desconectar Echo", self.drop)
+        self.pair_button = button(controls, "Pair Mac", self.pair, True)
+        button(controls, "Export host.json", self.export)
+        button(controls, "Disconnect Echo", self.drop)
         self.pin = tk.StringVar()
         self.pin_label = tk.Label(layout, textvariable=self.pin, font=("Consolas", 15),
                                   bg=BG, fg=ACCENT, anchor="w")
         self.pin_label.pack(fill="x", pady=(2, 4))
         more = tk.Frame(layout, bg=BG)
         more.pack(fill="x")
-        self.console_button = button(more, "Pasar de Windows App a Retina", self.console)
-        button(more, "Olvidar equipos", self.revoke)
+        self.console_button = button(more, "Switch from Windows App to Retina", self.console)
+        button(more, "Forget devices", self.revoke)
         self.context = tk.StringVar()
         tk.Label(layout, textvariable=self.context, wraplength=485, anchor="w", justify="left",
                  bg=BG, fg=SOFT, font=("Segoe UI", 10)).pack(fill="x", pady=8)
@@ -127,7 +127,7 @@ class Window:
         asyncio.set_event_loop(self.loop)
         try:
             self.loop.run_until_complete(self.server.start())
-            self.events.put(("started", "Listo para conectar"))
+            self.events.put(("started", "Ready to connect"))
             if not self.closing:
                 self.loop.run_forever()
         except Exception as exc:
@@ -140,41 +140,41 @@ class Window:
     def pair(self):
         if self.running:
             self.identity.issue_pin()
-            self.notice.set("Introduce el PIN en Echo. Caduca en tres minutos y sirve para un solo Mac.")
+            self.notice.set("Enter this PIN in Echo. It pairs one Mac and expires in three minutes.")
 
     def export(self):
-        file = filedialog.asksaveasfilename(parent=self.root, title="Guardar identidad pública de Pulse",
+        file = filedialog.asksaveasfilename(parent=self.root, title="Save Pulse host information",
                                             initialfile="host.json", defaultextension=".json",
-                                            filetypes=[("Configuración de Echo", "*.json")])
+                                            filetypes=[("Echo host configuration", "*.json")])
         if file:
             atomic_write(Path(file), json.dumps(self.identity.public(self.address), indent=2).encode())
-            self.notice.set("host.json exportado. Puedes pasárselo a tu Mac.")
+            self.notice.set("host.json exported. Transfer it to your Mac.")
 
     def drop(self):
         if self.running:
             asyncio.run_coroutine_threadsafe(self.server.disconnect(), self.loop)
 
     def revoke(self):
-        if messagebox.askyesno("Pulse", "¿Quitar el acceso a todos los equipos emparejados y cerrar la conexión activa?",
+        if messagebox.askyesno("Pulse", "Forget all paired devices and close the active connection?",
                                parent=self.root):
             self.identity.revoke()
             self.drop()
-            self.notice.set("Accesos retirados. Puedes generar otro PIN.")
+            self.notice.set("All devices have been unpaired. You can generate a new PIN.")
 
     def console(self):
         if self.server.active is not None:
-            messagebox.showinfo("Pulse", "Desconecta Echo primero. Después transfiere esta sesión y vuelve a conectar Echo.",
+            messagebox.showinfo("Pulse", "Disconnect Echo first. Then switch the session to the PC console and reconnect Echo.",
                                 parent=self.root)
             return
-        if not messagebox.askokcancel("Continuar en la consola del PC",
-                                     "Windows App se desconectará. Tus programas siguen abiertos en la misma sesión. "
-                                     "Ten Echo instalado y emparejado antes de continuar. Después abre Echo y conecta.",
+        if not messagebox.askokcancel("Continue on the PC console",
+                                     "Windows App will disconnect. Your apps will stay open in the same session. "
+                                     "Make sure Echo is installed and paired before continuing. Then open Echo and connect.",
                                      parent=self.root):
             return
         tool = str(Path(os.environ["SystemRoot"]) / "System32" / "tscon.exe")
         result = ctypes.windll.shell32.ShellExecuteW(None, "runas", tool, f"{current_session()} /dest:console", None, 0)
         if result <= 32:
-            self.notice.set("Windows no inició la transferencia. Revisa el aviso de administrador.")
+            self.notice.set("Windows could not switch the session to the PC console. Check the administrator prompt.")
 
     def tick(self):
         while not self.events.empty():
@@ -196,8 +196,8 @@ class Window:
         self.device.set(str(len(self.identity.devices())))
         remote = current_session() != ctypes.windll.kernel32.WTSGetActiveConsoleSessionId()
         self.console_button.config(state="normal" if remote and self.identity.devices() else "disabled")
-        self.context.set("Windows App controla esta sesión. Empareja y prueba Echo antes de pasar a Retina."
-                         if remote else "Sesión local. Echo puede solicitar el monitor virtual Retina a 60 Hz.")
+        self.context.set("Windows App controls this session. Pair and test Echo before switching to Retina."
+                         if remote else "This session is on the PC console. Echo can request the Retina virtual display at 60 Hz.")
         self.pair_button.config(state="normal" if self.running else "disabled")
         if not self.closing:
             self.root.after(250, self.tick)
@@ -206,7 +206,7 @@ class Window:
         if self.closing:
             return
         if self.server.active is not None and not messagebox.askokcancel(
-                "Pulse", "Echo está conectado. ¿Cerrar el anfitrión y restaurar la pantalla?", parent=self.root):
+                "Pulse", "Echo is connected. Close Pulse and restore the previous display layout?", parent=self.root):
             return
         self.closing = True
         self.root.withdraw()
@@ -222,8 +222,8 @@ class Window:
 
 def main():
     parser = argparse.ArgumentParser(prog="Pulse")
-    parser.add_argument("--export-host", metavar="ARCHIVO")
-    parser.add_argument("--bind-ip", metavar="IPv4", help="IPv4 local de una interfaz privada o de dominio")
+    parser.add_argument("--export-host", metavar="FILE")
+    parser.add_argument("--bind-ip", metavar="IPv4", help="Local IPv4 address on a private or domain network")
     parser.add_argument("--minimized", action="store_true")
     args = parser.parse_args()
     if args.export_host:

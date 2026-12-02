@@ -13,7 +13,42 @@ import time
 
 
 _HIDDEN = getattr(subprocess, "CREATE_NO_WINDOW", 0)
-PROFILES = {"retina": (2560, 1600), "panel": (2560, 1664), "4k": (3840, 2160), "desktop": None}
+PROFILES = {"retina": (2560, 1600), "panel": (2560, 1664), "4k": (3840, 2160),
+            "desktop": None, "match": None}
+MATCH_LIMITS = {"min_width": 320, "min_height": 200, "max_width": 4096, "max_height": 4096,
+                "max_pixels": 8294400, "alignment": 2, "fps": 60}
+
+
+def match_size(width, height):
+    limits = MATCH_LIMITS
+    if (type(width) is not int or type(height) is not int
+            or not limits["min_width"] <= width <= limits["max_width"]
+            or not limits["min_height"] <= height <= limits["max_height"]
+            or width % limits["alignment"] or height % limits["alignment"]
+            or width * height > limits["max_pixels"]):
+        raise ValueError("Unsupported match dimensions. Check capabilities and send even values for width and height.")
+    return width, height
+
+
+def capabilities():
+    limits = dict(MATCH_LIMITS, modes=None)
+    try:
+        probe = subprocess.run([_display_helper(), "list-modes"], stdin=subprocess.DEVNULL,
+                               capture_output=True, timeout=3, check=True, creationflags=_HIDDEN)
+        modes = json.loads(probe.stdout)
+        if isinstance(modes, list):
+            advertised = set()
+            for mode in modes:
+                if isinstance(mode, dict):
+                    try:
+                        advertised.add(match_size(mode.get("width"), mode.get("height")))
+                    except ValueError:
+                        continue
+            limits["modes"] = [{"width": w, "height": h} for w, h in sorted(advertised)]
+    except (OSError, RuntimeError, ValueError, KeyError, TypeError, subprocess.SubprocessError):
+        pass  # Limits remain available even when no current display can enumerate its timings.
+    limits["modes_known"] = limits["modes"] is not None
+    return {"op": "capabilities", "profiles": list(PROFILES), "match": limits, "local_cursor": True}
 
 
 def _app_dirs():
@@ -36,7 +71,7 @@ def find_ffmpeg():
     known = sorted(packages.glob("Gyan.FFmpeg*/ffmpeg*/bin/ffmpeg.exe"))
     if known:
         return str(known[-1])
-    raise RuntimeError("Instala FFmpeg con 'winget install -e --id Gyan.FFmpeg' en Windows.")
+    raise RuntimeError("Install FFmpeg on Windows with 'winget install -e --id Gyan.FFmpeg'.")
 
 
 def _display_helper():
@@ -44,7 +79,7 @@ def _display_helper():
         helper = path / "PulseDisplay.exe"
         if helper.is_file():
             return str(helper)
-    raise RuntimeError("Falta PulseDisplay.exe en la instalación de Pulse.")
+    raise RuntimeError("PulseDisplay.exe is missing from the Pulse installation.")
 
 
 def _keep_errors(pipe, errors, lost):
@@ -73,7 +108,7 @@ def _initial_read(read, timeout):
     try:
         value = result.get(timeout=timeout)
     except queue.Empty:
-        raise RuntimeError("Windows no entregó datos del escritorio dentro del tiempo de arranque.") from None
+        raise RuntimeError("Timed out waiting for Windows to return desktop capture data.") from None
     if isinstance(value, Exception):
         raise value
     return value
@@ -91,12 +126,14 @@ class VideoSession:
     close() can be called from the thread that handles disconnects to unblock read().
     """
 
-    def __init__(self, profile="retina", bitrate_mbps=40):
-        if profile not in PROFILES:
-            raise ValueError("Perfil de vídeo desconocido")
+    def __init__(self, profile="retina", bitrate_mbps=40, *, width=None, height=None, local_cursor=False):
+        if not isinstance(profile, str) or profile not in PROFILES:
+            raise ValueError("Unknown video profile.")
         if isinstance(bitrate_mbps, bool) or not isinstance(bitrate_mbps, int) or not 4 <= bitrate_mbps <= 90:
-            raise ValueError("El bitrate de vídeo debe estar entre 4 y 90 Mb/s")
+            raise ValueError("Video bitrate must be between 4 and 90 Mb/s.")
         self.profile = profile
+        self.local_cursor = local_cursor is True
+        self.requested_size = match_size(width, height) if profile == "match" else PROFILES[profile]
         self.bitrate = bitrate_mbps
         self.info = {}
         self.rect = None
@@ -121,50 +158,73 @@ class VideoSession:
 
     def _open(self):
         if self._opening or self._closed.is_set():
-            raise RuntimeError("La sesión de vídeo ya se ha abierto o cerrado.")
+            raise RuntimeError("This video session has already been opened or closed.")
         self._opening = True
         try:
             ffmpeg = find_ffmpeg()
-            self._display = _child([_display_helper(), self.profile], stdin=subprocess.PIPE)
+            command = [_display_helper(), self.profile]
+            if self.profile == "match":
+                command.extend(str(n) for n in self.requested_size)
+            self._display = _child(command, stdin=subprocess.PIPE)
             line = _initial_read(self._display.stdout.readline, 30)
             if not line:
                 details = self._display.stderr.read().decode("utf-8", "replace").strip()
-                raise RuntimeError(details or "No se pudo preparar la pantalla de Windows.")
+                raise RuntimeError(details or "Pulse could not prepare the Windows display.")
             display = json.loads(line)
+            if self.profile == "match":
+                self._check_match_mode(display)
             self.rect = display["x"], display["y"], display["width"], display["height"]
             self.info = dict(display, fps=60, profile=self.profile, bitrate_mbps=self.bitrate,
                              codec="h264", container="mpegts", backend="",
-                             native_match=PROFILES[self.profile] in (None, self.rect[2:]))
+                             native_match=self.requested_size in (None, self.rect[2:]))
+            if self.profile == "match":
+                self.info["requested_width"], self.info["requested_height"] = self.requested_size
+            if self.local_cursor:
+                self.info["local_cursor"] = True
             if display["rdp"] and self.profile != "desktop":
-                self.info["notice"] = ("Windows App/RDP controla esta sesión. Pulse transmite los píxeles de "
-                                       "este escritorio. Para el monitor Retina a 60 Hz, abre Pulse en la "
-                                       "sesión local de Windows y conecta Echo directamente.")
+                self.info["notice"] = ("Windows App (RDP) controls this session. Pulse is streaming the current desktop. "
+                                       "To use the Retina display at 60 Hz, open Pulse on the PC console "
+                                       "and connect Echo directly.")
             backends = ["dxgi", "dxgi-copy", "gdi"] if display["adapter"] >= 0 else ["gdi"]
             failures = []
             for backend in backends:
                 try:
                     if failures and self.info.get("target_id"):
                         self._refresh_output()
+                    output = self.info["adapter"], self.info["output"]
                     self._start_encoder(ffmpeg, backend)
-                except (OSError, RuntimeError) as exc:
+                    if self.profile == "match":
+                        self._refresh_output()
+                        if backend.startswith("dxgi") and output != (self.info["adapter"], self.info["output"]):
+                            raise RuntimeError("Windows changed the DXGI output index as capture started.")
+                except (OSError, RuntimeError, subprocess.TimeoutExpired) as exc:
                     failures.append(f"{backend}: {exc}")
                     self._stop_encoder()
                     continue
                 self.info["backend"] = backend + "/nvenc"
                 self._backend = backend
                 return self
-            raise RuntimeError("No se pudo iniciar la captura. " + " | ".join(failures))
+            raise RuntimeError("Capture could not start. " + " | ".join(failures))
         except BaseException:
             self.close()
             raise
+
+    def _check_match_mode(self, display):
+        if display.get("rdp") is not False:
+            raise RuntimeError("The match profile requires a local Windows console session.")
+        if (display.get("virtual_display") is not True or display.get("refresh") != MATCH_LIMITS["fps"]
+                or (display.get("width"), display.get("height")) != self.requested_size
+                or (display.get("x"), display.get("y")) != (0, 0)):
+            raise RuntimeError("Windows could not activate the virtual display at the requested resolution and 60 Hz.")
 
     def _start_encoder(self, ffmpeg, backend):
         x, y, w, h = self.rect
         # AVC 4:2:0 requires even dimensions. A one-pixel crop is only needed for unusual RDP sizes.
         width, height = w & ~1, h & ~1
         if min(width, height) < 2:
-            raise RuntimeError("La pantalla no tiene un área de captura válida.")
+            raise RuntimeError("The display has no valid capture area.")
         args = [ffmpeg, "-nostdin", "-hide_banner", "-loglevel", "error"]
+        draw_mouse = int(not self.local_cursor)
         if backend.startswith("dxgi"):
             # NVENC's packed RGB input uses BT.601 coefficients. H.273 code 6
             # carries those coefficients and is recognized by older macOS clients.
@@ -173,12 +233,12 @@ class VideoSession:
             # Preserve DXGI as the capture source in that case and transfer BGRA via RAM.
             transfer = ",hwdownload,format=bgra" if backend == "dxgi-copy" else ""
             graph = (f"ddagrab=output_idx={self.info['output']}:framerate=60:output_fmt=8bit"
-                     f":draw_mouse=1:dup_frames=1:video_size={width}x{height}{transfer}[screen]")
+                     f":draw_mouse={draw_mouse}:dup_frames=1:video_size={width}x{height}{transfer}[screen]")
             args += ["-init_hw_device", f"d3d11va=pulse:{self.info['adapter']}",
                      "-filter_hw_device", "pulse", "-filter_complex", graph, "-map", "[screen]"]
         else:
             matrix_name, matrix_code = "bt709", 1
-            args += ["-f", "gdigrab", "-framerate", "60", "-draw_mouse", "1",
+            args += ["-f", "gdigrab", "-framerate", "60", "-draw_mouse", str(draw_mouse),
                      "-offset_x", str(x), "-offset_y", str(y), "-video_size", f"{width}x{height}",
                      "-i", "desktop", "-map", "0:v:0",
                      "-vf", "scale=in_range=pc:out_range=tv:out_color_matrix=bt709,format=yuv420p"]
@@ -206,7 +266,7 @@ class VideoSession:
         initial = _initial_read(lambda: proc.stdout.read1(16384), 8)
         if not initial or initial[0] != 0x47:
             drain.join(0.2)
-            raise RuntimeError(" ".join(errors) or "El codificador no produjo MPEG-TS.")
+            raise RuntimeError(" ".join(errors) or "The encoder did not produce an MPEG-TS stream.")
         self._first = initial
         self.rect = x, y, width, height
         self.info.update(width=width, height=height)
@@ -216,7 +276,7 @@ class VideoSession:
         if self._closed.is_set() or proc is None:
             return b""
         if n < 1:
-            raise ValueError("Tamaño de lectura no válido")
+            raise ValueError("Invalid read size.")
         if self._first:
             prefix, self._first = self._first[:n], self._first[n:]
             return prefix
@@ -233,7 +293,7 @@ class VideoSession:
                     and time.monotonic() - self._last_recovery > 5):
                 self._recover_output()
                 return self.read(n)
-            raise RuntimeError("La captura de pantalla se ha detenido. " + " ".join(self._errors))
+            raise RuntimeError("Screen capture stopped. " + " ".join(self._errors))
         return chunk
 
     def _refresh_output(self):
@@ -241,12 +301,14 @@ class VideoSession:
         probe = subprocess.run([_display_helper(), mode], stdin=subprocess.DEVNULL, capture_output=True,
                                timeout=4, creationflags=_HIDDEN)
         if probe.returncode:
-            raise RuntimeError("La pantalla capturada dejó de estar activa.")
+            raise RuntimeError("The captured display is no longer active.")
         actual = json.loads(probe.stdout)
+        if self.profile == "match":
+            self._check_match_mode(actual)
         if (self.info["target_id"].casefold() != actual.get("target_id", "").casefold()
                 or any(self.info[k] != actual[k] for k in ("x", "y", "refresh", "rdp"))
                 or self.rect[2:] != (actual["width"] & ~1, actual["height"] & ~1)):
-            raise RuntimeError("La identidad o el modo de la pantalla cambió. Vuelve a conectar Echo.")
+            raise RuntimeError("The display or its mode changed. Reconnect Echo.")
         self.info.update({k: actual[k] for k in ("adapter", "output", "adapter_name", "device_name") if k in actual})
 
     def _recover_output(self):
@@ -268,7 +330,7 @@ class VideoSession:
                     return
                 except (OSError, ValueError, RuntimeError, subprocess.TimeoutExpired) as exc:
                     last = str(exc)
-        raise RuntimeError("DXGI perdió el acceso al escritorio y no pudo recuperar la misma salida. " + last)
+        raise RuntimeError("DXGI lost access to the desktop and could not reopen the same output. " + last)
 
     def _stop_encoder(self):
         proc = self._encoder
@@ -289,12 +351,8 @@ class VideoSession:
                 if display is not None:
                     # Graceful EOF lets the helper restore the console topology and mode.
                     display.stdin.close()
-                    try:
-                        display.wait(timeout=12)
-                    except subprocess.TimeoutExpired:
-                        # An outstanding Win32 display-mode change may still be completing.
-                        # Keep the guardian alive to recover the user's screens.
-                        pass
+                    # Caller awaits close on its worker thread before releasing the active session.
+                    display.wait()
                     display.stdout.close()
                     display.stderr.close()
                     self._display = None

@@ -15,19 +15,19 @@ $requirements = Join-Path $PSScriptRoot 'requirements.txt'
 
 $checkPython = "import sys, sysconfig; sys.exit(0 if sys.version_info[:2] == (3,13) and sysconfig.get_platform() == 'win-amd64' else 1)"
 & $Python -c $checkPython
-if ($LASTEXITCODE -ne 0) { throw 'Se necesita CPython 3.13 x64 para Windows. Indica su ruta con -Python.' }
+if ($LASTEXITCODE -ne 0) { throw 'Pulse requires CPython 3.13 for Windows x64. Specify its path with -Python.' }
 New-Item -ItemType Directory -Force -Path $work, $native, $dist | Out-Null
 if (-not (Test-Path -LiteralPath $py -PathType Leaf)) {
     & $Python -m venv $venv
-    if ($LASTEXITCODE -ne 0) { throw 'No se pudo crear el entorno virtual de Python.' }
+    if ($LASTEXITCODE -ne 0) { throw 'Could not create the Python virtual environment.' }
 }
 & $py -c $checkPython
-if ($LASTEXITCODE -ne 0) { throw 'El entorno existente en .build\venv requiere CPython 3.13 x64.' }
+if ($LASTEXITCODE -ne 0) { throw 'The existing .build\venv requires CPython 3.13 for Windows x64.' }
 & $py -m pip --disable-pip-version-check install -r $requirements
-if ($LASTEXITCODE -ne 0) { throw 'No se pudieron instalar las dependencias indicadas en requirements.txt.' }
+if ($LASTEXITCODE -ne 0) { throw 'Could not install the dependencies listed in requirements.txt.' }
 
 & (Join-Path $src 'Build-PulseDisplay.cmd') $native
-if ($LASTEXITCODE -ne 0) { throw 'No se pudo compilar PulseDisplay.cpp con MSVC x64 y el Windows SDK.' }
+if ($LASTEXITCODE -ne 0) { throw 'Could not build PulseDisplay.cpp with MSVC x64 and the Windows SDK.' }
 
 $arguments = @(
     '--onefile', '--windowed', '--noconfirm', '--noupx', '--name', 'Pulse',
@@ -36,5 +36,5 @@ $arguments = @(
     '--workpath', (Join-Path $work 'pyinstaller'), '--specpath', $work, $entry
 )
 & $py -m PyInstaller @arguments
-if ($LASTEXITCODE -ne 0) { throw 'PyInstaller no pudo generar Pulse.exe.' }
+if ($LASTEXITCODE -ne 0) { throw 'PyInstaller could not build Pulse.exe.' }
 Write-Output (Join-Path $dist 'Pulse.exe')

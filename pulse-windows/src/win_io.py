@@ -1,7 +1,9 @@
-"""Authenticated session input and text clipboard for the interactive Windows desktop."""
+"""Authenticated interactive input and native text and file clipboards."""
 import ctypes as C
 from ctypes import wintypes as W
 import math
+import os
+import struct
 import threading
 import time
 
@@ -37,6 +39,36 @@ def api(lib, name, result, *args):
     return fn
 
 
+class _CursorInfo(C.Structure):
+    _fields_ = [("size", W.DWORD), ("flags", W.DWORD), ("cursor", W.HANDLE),
+                ("screen_point", W.POINT)]
+
+
+get_cursor_info = api(user, "GetCursorInfo", W.BOOL, C.POINTER(_CursorInfo))
+load_cursor = api(user, "LoadCursorW", W.HANDLE, W.HINSTANCE, C.c_void_p)
+
+
+class CursorShape:
+    """Sample visibility and standard pointer shape for an authenticated client."""
+
+    def __init__(self):
+        shapes = {32513: "text", 32515: "crosshair", 32644: "resize_h",
+                  32645: "resize_v", 32648: "forbidden", 32649: "hand"}
+        self.shapes = {}
+        for resource, shape in shapes.items():
+            handle = load_cursor(None, resource)
+            if handle:
+                self.shapes[handle] = shape
+
+    def read(self):
+        info = _CursorInfo()
+        info.size = C.sizeof(info)
+        if not get_cursor_info(C.byref(info)):
+            return None
+        showing = bool(info.flags & 1) and not bool(info.flags & 2)
+        return self.shapes.get(info.cursor, "arrow"), showing
+
+
 send_input = api(user, "SendInput", W.UINT, W.UINT, C.POINTER(Input), C.c_int)
 get_metric = api(user, "GetSystemMetrics", C.c_int, C.c_int)
 set_dpi = api(user, "SetThreadDpiAwarenessContext", W.HANDLE, W.HANDLE)
@@ -60,8 +92,19 @@ size_of = api(kernel, "GlobalSize", C.c_size_t, W.HGLOBAL)
 lock_memory = api(kernel, "GlobalLock", W.LPVOID, W.HGLOBAL)
 unlock_memory = api(kernel, "GlobalUnlock", W.BOOL, W.HGLOBAL)
 free_memory = api(kernel, "GlobalFree", W.HGLOBAL, W.HGLOBAL)
+register_clip_format = api(user, "RegisterClipboardFormatW", W.UINT, W.LPCWSTR)
+query_drop = api(C.WinDLL("shell32", use_last_error=True), "DragQueryFileW", W.UINT,
+                 W.HANDLE, W.UINT, W.LPWSTR, W.UINT)
+get_drive_type = api(kernel, "GetDriveTypeW", W.UINT, W.LPCWSTR)
+open_win_file = api(kernel, "CreateFileW", W.HANDLE, W.LPCWSTR, W.DWORD, W.DWORD, W.LPVOID,
+                    W.DWORD, W.DWORD, W.HANDLE)
+get_file_type = api(kernel, "GetFileType", W.DWORD, W.HANDLE)
+get_file_info = api(kernel, "GetFileInformationByHandleEx", W.BOOL, W.HANDLE, C.c_int, W.LPVOID, W.DWORD)
+final_path = api(kernel, "GetFinalPathNameByHandleW", W.DWORD, W.HANDLE, W.LPWSTR, W.DWORD, W.DWORD)
+close_handle = api(kernel, "CloseHandle", W.BOOL, W.HANDLE)
 
 CF_UNICODETEXT = 13
+CF_HDROP = 15
 MAX_CLIPBOARD_BYTES = 1_048_576
 BUTTONS = {"left": (2, 4), "right": (8, 16), "middle": (32, 64)}
 
@@ -70,7 +113,7 @@ def send(events):
     if events:
         buf = (Input * len(events))(*events)
         if send_input(len(buf), buf, C.sizeof(Input)) != len(buf):
-            raise OSError("Windows no admite entrada en este escritorio o en una ventana con mayor elevación.")
+            raise OSError("Windows blocked input to this desktop or to a window running with higher privileges.")
 
 
 def key_event(vk, down):
@@ -91,7 +134,7 @@ def mouse_event(flags, x=0, y=0, data=0):
 
 def normalized(value):
     if type(value) not in (float, int) or not math.isfinite(value) or not 0 <= value <= 1:
-        raise ValueError("Coordenada normalizada no válida.")
+        raise ValueError("Invalid normalized coordinate.")
     return value
 
 
@@ -103,7 +146,7 @@ def abs_point(nx, ny, rect):
         if old_context:
             set_dpi(old_context)
     if width < 1 or height < 1:
-        raise RuntimeError("El escritorio virtual de Windows no tiene superficie activa.")
+        raise RuntimeError("The Windows virtual desktop has no active display area.")
     left, top, displayed_width, displayed_height = rect
     x = left + round(nx * (displayed_width - 1)) - virtual_x
     y = top + round(ny * (displayed_height - 1)) - virtual_y
@@ -114,14 +157,119 @@ def abs_point(nx, ny, rect):
 
 def checked_text(value):
     if not isinstance(value, str) or "\0" in value or len(value.encode("utf-8")) > MAX_CLIPBOARD_BYTES:
-        raise ValueError("Texto no válido o superior a 1 MiB.")
+        raise ValueError("Text is invalid or exceeds 1 MiB.")
     return value
+
+
+def is_local_drive(path):
+    drive = path.drive
+    return (len(drive) == 2 and drive[0] in "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz"
+            and drive[1] == ":" and get_drive_type(path.anchor) in (2, 3, 5, 6))
+
+
+def open_selected_file(path):
+    """Verify the opened object and final local path before any bytes are read."""
+    import msvcrt
+    from file_clipboard import native, TransferError
+    expected = native(path)
+    # OPEN_EXISTING, FILE_SHARE_READ, OPEN_REPARSE_POINT and SEQUENTIAL_SCAN.
+    handle = open_win_file(expected, 0x80000000, 1, None, 3, 0x00200000 | 0x08000000, None)
+    if handle == C.c_void_p(-1).value:
+        raise C.WinError(C.get_last_error())
+    try:
+        tag = (W.DWORD * 2)()  # FILE_ATTRIBUTE_TAG_INFO
+        if (get_file_type(handle) != 1 or not get_file_info(handle, 9, tag, C.sizeof(tag))
+                or tag[0] & (0x400 | 0x10)):
+            raise TransferError("Only regular local files can be copied.")
+        length = final_path(handle, None, 0, 0)
+        if not 0 < length <= 32768:
+            raise TransferError("The selected file's location could not be verified.")
+        buf = C.create_unicode_buffer(length)
+        if not 0 < final_path(handle, buf, length, 0) < length or os.path.normcase(buf.value) != os.path.normcase(expected):
+            raise TransferError("The selected file's location changed.")
+        fd = msvcrt.open_osfhandle(handle, os.O_RDONLY | os.O_BINARY)
+        handle = None  # The descriptor now owns the Windows handle.
+        return os.fdopen(fd, "rb", buffering=0)
+    finally:
+        if handle is not None:
+            close_handle(handle)
+
+
+def clipboard_memory(data):
+    handle = alloc(2, len(data))  # GMEM_MOVEABLE
+    if not handle:
+        raise MemoryError("Windows could not allocate clipboard memory.")
+    ptr = lock_memory(handle)
+    if not ptr:
+        free_memory(handle)
+        raise C.WinError(C.get_last_error())
+    try:
+        C.memmove(ptr, data, len(data))
+    finally:
+        unlock_memory(handle)
+    return handle
 
 
 class Clipboard:
     def __init__(self):
         self.last = clip_sequence()
         self.mutex = threading.Lock()
+        self.file_marker = None
+        self.drop_effect = None
+
+    sequence = staticmethod(clip_sequence)
+
+    def _file_formats(self):
+        if self.file_marker is None:
+            marker = register_clip_format("Pulse and Echo File Clipboard v1")
+            effect = register_clip_format("Preferred DropEffect")
+            if not marker or not effect:
+                raise C.WinError(C.get_last_error())
+            self.file_marker, self.drop_effect = marker, effect
+
+    @staticmethod
+    def _drop_paths():
+        from file_clipboard import MAX_ENTRIES
+        handle = clip_get(CF_HDROP)
+        count = query_drop(handle, 0xffffffff, None, 0) if handle else 0
+        if not 0 < count <= MAX_ENTRIES:
+            raise ValueError("Invalid file selection.")
+        paths = []
+        for index in range(count):
+            length = query_drop(handle, index, None, 0)
+            if not 0 < length <= 32767:
+                raise ValueError("Invalid clipboard file path.")
+            buf = C.create_unicode_buffer(length + 1)
+            if query_drop(handle, index, buf, length + 1) != length:
+                raise ValueError("The clipboard file selection changed.")
+            paths.append(buf.value)
+        return paths
+
+    def file_selection(self, previous):
+        with self.mutex:
+            sequence = clip_sequence()
+            if not sequence or sequence == previous or not clip_open(None):
+                return previous, None, False
+            try:
+                self._file_formats()
+                sequence = clip_sequence()
+                if not clip_available(CF_HDROP):
+                    return sequence, None, False
+                if clip_available(self.file_marker):
+                    return sequence, None, True
+                return sequence, self._drop_paths(), False
+            finally:
+                clip_close()
+
+    def current_file_paths(self):
+        """None means the clipboard is busy. Keep all cached publications in that case."""
+        with self.mutex:
+            if not clip_open(None):
+                return None
+            try:
+                return self._drop_paths() if clip_available(CF_HDROP) else ()
+            finally:
+                clip_close()
 
     def poll(self):
         with self.mutex:
@@ -129,7 +277,7 @@ class Clipboard:
             if not changed or changed == self.last or not clip_open(None):
                 return None
             try:
-                if not clip_available(CF_UNICODETEXT):
+                if clip_available(CF_HDROP) or not clip_available(CF_UNICODETEXT):
                     self.last = clip_sequence()
                     return None
                 handle = clip_get(CF_UNICODETEXT)
@@ -153,37 +301,49 @@ class Clipboard:
 
     def put(self, text):
         raw = (checked_text(text) + "\0").encode("utf-16-le")
+        self._publish([(CF_UNICODETEXT, raw)])
+
+    def put_files(self, paths, expected, *, allowed=None):
+        self._file_formats()
+        # DROPFILES at offset 0 followed by a double-NUL-terminated list of UTF-16 paths.
+        names = ("\0".join(map(str, paths)) + "\0\0").encode("utf-16-le")
+        drop = struct.pack("<IiiII", 20, 0, 0, 0, 1) + names
+        return self._publish([(self.file_marker, b"\x01"), (self.drop_effect, struct.pack("<I", 1)),
+                              (CF_HDROP, drop)], expected, allowed)
+
+    def _publish(self, formats, expected=None, allowed=None):
         with self.mutex:
             # SetClipboardData needs a real owner window after EmptyClipboard.
             owner = new_window(0, "STATIC", "Pulse", 0, 0, 0, 0, 0, -3, None, None, None)
             if not owner:
                 raise C.WinError(C.get_last_error())
-            handle = alloc(2, len(raw))  # GMEM_MOVEABLE
+            handles = {}
             opened = False
             try:
-                if not handle:
-                    raise MemoryError("Windows no ha reservado el texto para el portapapeles.")
-                ptr = lock_memory(handle)
-                if not ptr:
-                    raise C.WinError(C.get_last_error())
-                try:
-                    C.memmove(ptr, raw, len(raw))
-                finally:
-                    unlock_memory(handle)
+                for fmt, data in formats:
+                    handles[fmt] = clipboard_memory(data)
                 deadline = time.monotonic() + .25
                 while not clip_open(owner):
                     if time.monotonic() >= deadline:
-                        raise OSError("Otra aplicación mantiene ocupado el portapapeles de Windows.")
+                        raise OSError("Another app is using the Windows clipboard.")
                     time.sleep(.005)
                 opened = True
-                if not clip_clear() or not clip_set(CF_UNICODETEXT, handle):
+                if (allowed is not None and not allowed()) or (expected is not None and clip_sequence() != expected):
+                    return False
+                if not clip_clear():
                     raise C.WinError(C.get_last_error())
-                handle = None  # Windows owns it now.
+                for fmt, _ in formats:
+                    if not clip_set(fmt, handles[fmt]):
+                        error = C.get_last_error()
+                        clip_clear()
+                        raise C.WinError(error)
+                    del handles[fmt]  # Windows owns it now.
                 self.last = clip_sequence()
+                return True
             finally:
                 if opened:
                     clip_close()
-                if handle:
+                for handle in handles.values():
                     free_memory(handle)
                 destroy_window(owner)
 
@@ -191,7 +351,7 @@ class Clipboard:
 class InputSession:
     def __init__(self, rect):
         if len(rect) != 4 or min(rect[2:]) <= 0:
-            raise ValueError("Rectángulo de captura no válido.")
+            raise ValueError("Invalid capture rectangle.")
         self.rect = tuple(rect)
         self.keys = set()
         self.buttons = set()
@@ -205,14 +365,14 @@ class InputSession:
         if kind == "key":
             vk, down = msg["vk"], msg["down"]
             if type(vk) is not int or not 1 <= vk <= 254 or type(down) is not bool:
-                raise ValueError("Tecla virtual no válida.")
+                raise ValueError("Invalid virtual-key code.")
             if down or vk in self.keys:
                 send([key_event(vk, down)])
                 (self.keys.add if down else self.keys.discard)(vk)
         elif kind == "text":
             text = checked_text(msg["text"])
             if len(text) > 4096:
-                raise ValueError("Para texto mayor de 4096 caracteres usa el portapapeles.")
+                raise ValueError("Use the clipboard for text longer than 4,096 characters.")
             encoded = text.encode("utf-16-le")
             events = []
             for i in range(0, len(encoded), 2):
@@ -226,21 +386,21 @@ class InputSession:
         elif kind == "button":
             name, down = msg["button"], msg["down"]
             if name not in BUTTONS or type(down) is not bool:
-                raise ValueError("Botón de ratón no válido.")
+                raise ValueError("Invalid mouse button.")
             if down or name in self.buttons:
                 send([mouse_event(BUTTONS[name][0 if down else 1])])
                 (self.buttons.add if down else self.buttons.discard)(name)
         elif kind == "scroll":
             dx, dy = msg.get("dx", 0), msg.get("dy", 0)
             if any(type(n) is not int or abs(n) > 12000 for n in (dx, dy)):
-                raise ValueError("Desplazamiento de rueda no válido.")
+                raise ValueError("Invalid scroll wheel delta.")
             send([mouse_event(flag, data=delta) for flag, delta in ((0x800, dy), (0x1000, dx)) if delta])
         elif kind == "clip":
             self.clipboard.put(msg["text"])
         elif kind == "release":
             self.close()
         else:
-            raise ValueError("Tipo de entrada desconocido.")
+            raise ValueError("Unknown input type.")
 
     def close(self):
         events = [key_event(vk, False) for vk in self.keys]

@@ -1,30 +1,11 @@
 #import "Echo.h"
-#import <Network/Network.h>
+#import "LinkSecurity.h"
 #import <Security/Security.h>
 #import <CommonCrypto/CommonDigest.h>
 #import <arpa/inet.h>
 
-@implementation EchoLink {
-    nw_connection_t _conn;
-    dispatch_queue_t _net;
-    NSMutableData *_buffer;
-    BOOL _ended, _connected;
-}
-- (instancetype)init {
-    if ((self = [super init])) {
-        _net = dispatch_queue_create("Echo.network", DISPATCH_QUEUE_SERIAL);
-        _buffer = [NSMutableData data];
-    }
-    return self;
-}
-- (void)fail:(NSString *)why {
-    if (_ended) return;
-    _ended=YES;
-    if (_conn) { nw_connection_cancel(_conn); _conn=nil; }
-    dispatch_async(dispatch_get_main_queue(), ^{ if(self.onClose) self.onClose(why); });
-}
-- (void)openHost:(NSString *)host port:(NSUInteger)port fingerprint:(NSString *)pin {
-    nw_parameters_t params = nw_parameters_create_secure_tcp(^(nw_protocol_options_t tls) {
+nw_parameters_t EchoPinnedParameters(NSString *pin, dispatch_queue_t queue) {
+    return nw_parameters_create_secure_tcp(^(nw_protocol_options_t tls) {
         sec_protocol_options_t options = nw_tls_copy_sec_protocol_options(tls);
         sec_protocol_options_set_min_tls_protocol_version(options, tls_protocol_version_TLSv12);
         sec_protocol_options_set_verify_block(options, ^(sec_protocol_metadata_t metadata,
@@ -44,8 +25,34 @@
             if (certs) CFRelease(certs);
             CFRelease(t);
             finish(matches);
-        }, self->_net);
+        }, queue);
     }, ^(nw_protocol_options_t tcp) { nw_tcp_options_set_no_delay(tcp, true); });
+}
+
+@implementation EchoLink {
+    nw_connection_t _conn;
+    dispatch_queue_t _net;
+    dispatch_semaphore_t _audioSlots;
+    NSMutableData *_buffer;
+    BOOL _ended, _connected;
+}
+- (instancetype)init {
+    if ((self = [super init])) {
+        dispatch_queue_attr_t interactive=dispatch_queue_attr_make_with_qos_class(DISPATCH_QUEUE_SERIAL,QOS_CLASS_USER_INITIATED,0);
+        _net = dispatch_queue_create("Echo.network", interactive);
+        _audioSlots=dispatch_semaphore_create(6);
+        _buffer = [NSMutableData data];
+    }
+    return self;
+}
+- (void)fail:(NSString *)why {
+    if (_ended) return;
+    _ended=YES;
+    if (_conn) { nw_connection_cancel(_conn); _conn=nil; }
+    dispatch_async(dispatch_get_main_queue(), ^{ if(self.onClose) self.onClose(why); });
+}
+- (void)openHost:(NSString *)host port:(NSUInteger)port fingerprint:(NSString *)pin {
+    nw_parameters_t params=EchoPinnedParameters(pin,_net);
     NSString *service=[NSString stringWithFormat:@"%lu",(unsigned long)port];
     _conn=nw_connection_create(nw_endpoint_create_host(host.UTF8String,service.UTF8String),params);
     nw_connection_set_queue(_conn,_net);
@@ -58,14 +65,14 @@
             dispatch_async(dispatch_get_main_queue(),^{ if(link.onReady) link.onReady(); });
             [link readMore];
         } else if(state==nw_connection_state_failed) {
-            [link fail:[NSString stringWithFormat:@"Error de conexión (%d). Comprueba la IP, Pulse y la huella del certificado.",error?nw_error_get_error_code(error):0]];
+            [link fail:[NSString stringWithFormat:@"Connection failed (%d). Check the PC address, Pulse and the certificate fingerprint.",error?nw_error_get_error_code(error):0]];
         }
     });
     nw_connection_t opening=_conn;
     dispatch_after(dispatch_time(DISPATCH_TIME_NOW,12*NSEC_PER_SEC),_net,^{
         EchoLink *link=weakSelf;
         if (link && link->_conn==opening && !link->_ended &&
-            !link->_connected) [link fail:@"Pulse no ha respondido. Comprueba la red local."];
+            !link->_connected) [link fail:@"Pulse did not respond. Check the local network connection."];
     });
     nw_connection_start(_conn);
 }
@@ -86,7 +93,7 @@
                 uint32_t n; memcpy(&n,p+1,4); n=ntohl(n);
                 char type=(char)p[0];
                 if(n>8u*1024*1024 || (type!='J' && type!='A' && type!='V')) {
-                    [link fail:@"Trama de Pulse inválida."]; return;
+                    [link fail:@"Pulse sent an invalid message."]; return;
                 }
                 if(link->_buffer.length-cursor-5<n) break;
                 NSData *body=[NSData dataWithBytes:p+5 length:n];
@@ -94,6 +101,15 @@
                     // Decode on the serial receive queue so a busy UI cannot stall every video packet.
                     void (^consume)(NSData *)=link.onVideo;
                     if(consume) consume(body);
+                } else if(type=='A') {
+                    // Pulse sends 20 ms of stereo PCM per packet. Bound the backlog without
+                    // holding the video receiver while the main thread schedules playback.
+                    if(n<=96000 && dispatch_semaphore_wait(link->_audioSlots,DISPATCH_TIME_NOW)==0) {
+                        dispatch_async(dispatch_get_main_queue(),^{
+                            if(link.onMessage) link.onMessage(type,body);
+                            dispatch_semaphore_signal(link->_audioSlots);
+                        });
+                    }
                 } else {
                     // A ready message must finish creating the receiver before the first video packet.
                     dispatch_sync(dispatch_get_main_queue(),^{ if(link.onMessage) link.onMessage(type,body); });
@@ -102,7 +118,7 @@
             }
             if(cursor) [link->_buffer replaceBytesInRange:NSMakeRange(0,cursor) withBytes:nullptr length:0];
         }
-        if (complete||error) [link fail:@"Se ha cerrado la conexión con Pulse."];
+        if (complete||error) [link fail:@"The connection to Pulse closed."];
         else [link readMore];
     });
 }
@@ -119,11 +135,11 @@
         [packet appendBytes:&kind length:1]; [packet appendBytes:&be length:4]; [packet appendData:data];
         dispatch_data_t buf=dispatch_data_create(packet.bytes,packet.length,self->_net,^{(void)packet;});
         nw_connection_send(self->_conn,buf,NW_CONNECTION_DEFAULT_MESSAGE_CONTEXT,true,^(nw_error_t error){
-            if(error) [self fail:@"Error al enviar datos a Pulse."];
+            if(error) [self fail:@"Could not send data to Pulse."];
         });
     });
 }
-- (void)close { dispatch_async(_net,^{[self fail:@"Desconectado."];}); }
+- (void)close { dispatch_async(_net,^{[self fail:@"Disconnected."];}); }
 @end
 
 static NSMutableDictionary *tokenQuery(NSString *fp) {

@@ -16,8 +16,11 @@ typedef void (^JSONSender)(NSDictionary *);
 
 @interface EchoVideo : NSObject <MTKViewDelegate>
 @property (copy) void (^failure)(NSString *);
+@property (copy) void (^latencyStatus)(NSString *);
 - (instancetype)initWithView:(MTKView *)view;
 - (void)feed:(NSData *)data;
+- (void)beginLatencyMeasurement;
+- (void)noteLatencyKeyDown;
 - (void)stop;
 - (NSArray<NSNumber *> *)counts;
 @property (readonly) CGSize decodedSize;
@@ -34,10 +37,12 @@ typedef void (^JSONSender)(NSDictionary *);
 @interface InputView : MTKView <NSTextInputClient>
 @property (copy) JSONSender sendInput;
 @property (copy) void (^shortcut)(unichar);
-@property (copy) void (^beforePaste)(void);
+@property (copy) BOOL (^beforePaste)(void); // YES defers this Command-V.
 @property NSInteger streamWidth, streamHeight;
 - (void)keyEvent:(NSEvent *)e;
+- (void)sendClipboardPaste;
 - (void)releaseInputs;
+- (void)setRemoteCursorShape:(NSString *)shape visible:(BOOL)visible;
 @end
 NSString *EchoToken(NSString *fingerprint);
 BOOL EchoSaveToken(NSString *fingerprint, NSString *token);

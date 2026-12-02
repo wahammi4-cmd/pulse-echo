@@ -1,37 +1,63 @@
 # Echo for macOS
 
-Echo displays and controls a Pulse desktop full screen. It requires macOS 14 or later, Metal and hardware H.264 decoding. The installer builds for the architecture of the Mac running it and opens `~/Applications/Echo.app`. The button names below match the Spanish interface.
+Echo displays and controls a Windows desktop streamed by Pulse. It requires macOS 14 or later, Metal and hardware H.264 decoding. The installer builds Echo for the Mac running it and launches `~/Applications/Echo.app`.
 
 ## Install and connect
 
 1. Install Apple's Command Line Tools if needed with `xcode-select --install`. From the `echo-macos` directory, run the installer.
 
    ```sh
-   /bin/bash ./Instalar-Echo.command
+   /bin/bash ./Install-Echo.command
    ```
 
-2. In Pulse for Windows, click **Exportar host.json** and transfer the exported profile directly to the Mac. It contains the PC's address, port and public certificate fingerprint. In Echo, click **Importar perfil de Pulse…** and select the file. Import a new profile when switching to a different PC. [Windows setup](../pulse-windows/README.md)
-3. In Pulse, click **Emparejar Mac**. Enter the eight-digit PIN in Echo, choose a display profile and click **Conectar al escritorio**. Echo reuses the saved pairing on later connections.
+2. In Pulse on Windows, click **Export host.json** and transfer the file directly to your Mac. It contains the PC's address, port and public certificate fingerprint. In Echo, click **Import Pulse profile…** and select the file. Import a new profile when switching PCs. [Windows setup](../pulse-windows/README.md)
+3. In Pulse, click **Pair Mac**. Enter the eight-digit PIN in Echo, choose a display profile and click **Connect to desktop**. Echo reuses the saved pairing on subsequent connections.
 
-| Profile shown in Echo | Windows capture |
+| Profile in Echo | Windows desktop |
 | --- | --- |
-| Retina bajo la cámara | 2560 × 1600 at 60 Hz, below the MacBook camera |
-| Panel completo | 2560 × 1664 at 60 Hz |
-| Monitor externo 4K | 3840 × 2160 at 60 Hz |
-| Escritorio actual del PC | Current desktop size and source refresh rate |
+| Retina below the camera | 2560 × 1600 at 60 Hz, below the MacBook camera |
+| Full panel | 2560 × 1664 at 60 Hz |
+| External 4K monitor | 3840 × 2160 at 60 Hz |
+| Current PC desktop | The current desktop dimensions and source refresh rate |
+| Match my Mac | One Windows pixel per usable Mac point, rounded down to even dimensions, at 60 Hz |
 
-The fixed-size profiles need the Windows virtual display. Your macOS display scaling controls the size of the Mac interface. Echo reports the dimensions of the video it actually decodes. If Windows App is open, check that Echo displays the desktop and accepts input before switching. Leave Echo with **Control + Option + Esc**, click **Pasar de Windows App a Retina** in Pulse and reconnect in Echo. Windows keeps the programs in that session open.
+**Match my Mac** uses the active macOS display scaling. In full screen it fits the desktop below the camera. For example, a 1710 × 1112-point display with a 37.5-point top inset requests **1710 × 1074**. Select **Open in a window** for a resizable desktop. The initial content area is 1280 × 800 points when it fits. The title bar is outside that area.
 
-## Clipboard, microphone and frame rate
+While you drag a window edge, Echo scales the current image proportionally. When you release it, Echo requests the new size if the Windows virtual display supports it. The window stays open while Pulse switches modes and Echo reconnects. The green window button or **Control + Command + F** switches between windowed and full-screen views. If the driver lacks a requested mode, Echo displays the size Windows is using. You can add a mode on the PC. [Windows virtual display setup](../pulse-windows/monitor/README.md)
 
-- **Copy text.** Enable **Compartir texto copiado durante la sesión**. In Windows Notepad, copy a phrase with **⌘C**. Hide Echo with **Control + Option + H** and paste into TextEdit with **⌘V**. Copy a different phrase in TextEdit, return to Echo from the Dock and paste in Windows. The limit is 500,000 UTF-8 bytes per copy.
-- **Send microphone audio.** Select the input in macOS **System Settings → Sound → Input**. Enable **Enviar mi micrófono a Windows** in Echo and grant microphone access when macOS asks. In the Windows app, select **CABLE Output** or **Hi-Fi Cable Output**. **Control + Option + M** toggles the microphone during a session. [Windows audio configuration](../pulse-windows/monitor/GUIA.md)
-- **Check smoothness.** Press **Control + Option + I**. The down arrow counts received frames, **Dec.** counts decoded frames and **Pantalla** counts new frames Metal confirms were presented. For a one-minute test, keep motion on screen for the full minute. Copy `~/Library/Logs/Echo/ultima-sesion.csv` before reconnecting. Each connection starts a new log.
+When the exact mode is missing at connection time, Echo looks for a Windows mode within 2% of the Mac viewport's aspect ratio. It prefers a mode that covers the viewport in both dimensions. For a 1710 × 1074 viewport with a choice of 1920 × 1080 or 2560 × 1600, Echo requests 2560 × 1600. If no mode has a similar shape, it selects the closest width and height.
 
-To build into a different directory without launching the app, supply a destination named `Echo.app`.
+When an older Pulse cannot negotiate **Match my Mac**, Echo tries the fixed **Retina** profile once with the saved pairing. The desktop shows the actual dimensions and a reminder to update Pulse. Echo keeps your window choice and tries **Match my Mac** on the next connection.
 
-```sh
-/bin/bash ./Instalar-Echo.command --solo-compilar "$TMPDIR/Echo.app"
+The three fixed-size profiles and **Match my Mac** use the Windows virtual display. If you use Windows App, first verify that Echo displays the desktop and accepts input. Leave Echo with **Control + Option + Esc**, click **Switch from Windows App to Retina** in Pulse, then reconnect. The Windows session keeps its programs open.
+
+## Clipboard, microphone and display checks
+
+- **Copy text.** Enable **Share copied text during the session**. In Windows Notepad, copy a phrase with **⌘C**. Hide Echo with **Control + Option + H** and paste into TextEdit with **⌘V**. Copy another phrase in TextEdit, return to Echo and paste in Windows. The limit is 500,000 UTF-8 bytes per copy.
+- **Copy from Finder to Windows.** Before connecting, enable **Share copied files and folders**. Copy files or folders in Finder with **⌘C**, switch to Echo, open the destination in File Explorer and press **⌘V**. If the transfer is still running, Echo holds the paste until Windows confirms the files. Switching away from Echo, typing or clicking another target cancels the pending paste. When Echo displays **Ready to paste in Windows**, you can paste again in your chosen destination.
+- **Copy from Windows to Finder.** During the session, select items in File Explorer and press **⌘C**. Wait for **Ready to paste in Finder** in Echo, switch to Finder, open a destination folder and press **⌘V**. Echo puts native file URLs on the Mac clipboard after verifying every file. Multiple selections, nested folders, empty folders and empty files are supported. Copying something else on the Mac during receipt keeps that newer clipboard. File sharing starts off, remembers your choice and works independently of text sharing. The transfer uses the existing pairing.
+- **Send microphone audio.** Select your input in macOS **System Settings → Sound → Input**. Enable **Send my microphone to Windows** in Echo and grant microphone access when prompted. In the Windows app, select **CABLE Output** or **Hi-Fi Cable Output**. **Control + Option + M** toggles the microphone during a session. [Windows audio setup](../pulse-windows/monitor/README.md)
+- **Check the frame rate.** Press **Control + Option + I**. The overlay shows the decoded pixel dimensions. The down arrow counts received frames, **Dec.** counts decoded frames and **Display** counts new frames that Metal confirms were presented. Keep motion on screen for 60 seconds with Echo in front. Copy `~/Library/Logs/Echo/latest-session.csv` before starting another session.
+- **Leave the desktop.** Press **Control + Option + Esc** or close the desktop window.
+
+Echo stages received files in `~/Library/Caches/local.pulse.echo/ClipboardFiles`. When file sharing connects, it removes abandoned partial transfers and completed selections older than seven days, keeping the selection currently on the clipboard. Pasting into a Finder destination creates an independent copy there.
+
+## Measure input latency
+
+To measure the delay from a key press in Echo to the new frame presented on the Mac, build the test chart on the PC. Open an x64 Visual Studio Developer Command Prompt in `pulse-windows\tests` and run the following command. [Windows test chart](../pulse-windows/tests/LatencyChart.cpp)
+
+```bat
+cl /nologo /O2 /std:c++17 /EHsc LatencyChart.cpp user32.lib gdi32.lib /link /SUBSYSTEM:WINDOWS
 ```
 
-From the same directory, run `/bin/bash tests/test-video-color.sh` to check the Metal color conversion with generated BT.601 and BT.709 samples. The test runs locally without connecting to a PC.
+Connect with the **2560 × 1600 Retina** profile, run `LatencyChart.exe` on Windows and give its window focus. In Echo, choose **Measure input latency…** from the Echo menu or press **Control + Option + L**. Press **F8** once per prompt, waiting for the count to advance each time. On some Mac keyboards, hold **Fn** to send F8. Echo compares six presses with buffered frames and six showing the newest frame. The local `~/Library/Logs/Echo/input-latency.csv` contains the queue policy, sample number and elapsed times to decode and display.
+
+## Build and test
+
+To build without launching Echo, pass a destination named `Echo.app`.
+
+```sh
+/bin/bash ./Install-Echo.command --build-only "$TMPDIR/Echo.app"
+```
+
+From the same directory, run `/bin/bash tests/test-video-color.sh` to check Metal color conversion with generated BT.601 and BT.709 samples. Run `python3 tests/test-file-clipboard.py` for a local TLS file-transfer test with a private pasteboard, or `/bin/bash tests/test-legacy-pulse.sh` to verify the connection flow for older hosts. These tests run locally.

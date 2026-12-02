@@ -1,13 +1,14 @@
 #Requires -RunAsAdministrator
 [CmdletBinding()]
-param([string]$Programa = (Join-Path $env:LOCALAPPDATA 'Programs\Pulse-Native\Pulse.exe'))
+param([Alias('Programa')][string]$Program = (Join-Path $env:LOCALAPPDATA 'Programs\Pulse-Native\Pulse.exe'))
 
 $ErrorActionPreference = 'Stop'
-$exe = (Get-Item -LiteralPath $Programa).FullName
+$exe = (Get-Item -LiteralPath $Program).FullName
 if (-not (Test-Path -LiteralPath $exe -PathType Leaf) -or [IO.Path]::GetFileName($exe) -ne 'Pulse.exe') {
-    throw 'Indica el Pulse.exe instalado con -Programa.'
+    throw 'Specify the installed Pulse.exe with -Program.'
 }
 $name = 'PulseEcho-LAN-TCP-48770'
+$displayName = 'Pulse for Windows (Echo on the local network)'
 $rule = Get-NetFirewallRule -PolicyStore PersistentStore -Name $name -ErrorAction SilentlyContinue
 $settings = @{
     PolicyStore = 'PersistentStore'
@@ -23,10 +24,10 @@ $settings = @{
 }
 if ($rule) {
     if (($rule | Get-NetFirewallApplicationFilter).Program -ne $exe) {
-        throw "La regla $name ya corresponde a otra instalacion."
+        throw "Rule $name already belongs to a different installation."
     }
-    Set-NetFirewallRule @settings
+    Set-NetFirewallRule @settings -NewDisplayName $displayName | Out-Null
 } else {
-    New-NetFirewallRule @settings -DisplayName 'Pulse para Windows (Echo en la red local)' | Out-Null
+    New-NetFirewallRule @settings -DisplayName $displayName | Out-Null
 }
-Write-Output "Regla $name configurada para $exe."
+Write-Output "Configured firewall rule $name for $exe."

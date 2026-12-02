@@ -1,7 +1,7 @@
 @echo off
 setlocal
 if "%~1"=="" (
-    echo Uso: %~nx0 DIRECTORIO_DE_COMPILACION 1>&2
+    echo Usage: %~nx0 BUILD_DIRECTORY 1>&2
     exit /b 2
 )
 set "OUT=%~f1"
@@ -18,5 +18,5 @@ if errorlevel 1 exit /b 1
 cl.exe /nologo /EHsc /std:c++17 /O2 /MT /W4 /utf-8 /DUNICODE /D_UNICODE "%~dp0PulseDisplay.cpp" /Fo"%OUT%\PulseDisplay.obj" /Fe"%OUT%\PulseDisplay.exe" /link /INCREMENTAL:NO dxgi.lib user32.lib wtsapi32.lib
 exit /b %ERRORLEVEL%
 :missing
-echo Instala Visual Studio Build Tools con MSVC C++ x64 y el Windows SDK. 1>&2
+echo Install Visual Studio Build Tools with MSVC C++ x64 and the Windows SDK. 1>&2
 exit /b 1
