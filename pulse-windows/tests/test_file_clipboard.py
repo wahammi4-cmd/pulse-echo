@@ -31,6 +31,7 @@ class Clipboard:
     def __init__(self):
         self.number = 1
         self.paths = []
+        self.file_reads = 0
         self.marked = False
         self.lock = threading.Lock()
 
@@ -42,10 +43,13 @@ class Clipboard:
         with self.lock:
             return list(self.paths)
 
-    def file_selection(self, previous):
+    def file_selection(self, previous, read_marked_paths=False):
         with self.lock:
-            if previous == self.number:
+            if not previous or not self.number or previous == self.number:
                 return previous, None, False
+            if self.marked and not read_marked_paths:
+                return self.number, None, True
+            self.file_reads += 1
             return self.number, list(self.paths), self.marked
 
     def local(self, *paths):
@@ -148,17 +152,41 @@ class FilesystemTests(unittest.TestCase):
             item.publish(item.id, self.clip, allowed=lambda: False)
         item.discard()
         self.assertEqual(list(self.cache.iterdir()), [])
-        saved, old, keep = [self.cache / n for n in ("ready-keep", "incoming-old", "unrelated")]
-        for directory in (saved, old, keep):
+        saved, old, keep, unrelated = [self.cache / n for n in (
+            f"ready-{uuid.uuid4()}", f"incoming-{uuid.uuid4()}", "ready-keep", "incoming-old")]
+        for directory in (saved, old, keep, unrelated):
             directory.mkdir()
         later = time.time() + 8*24*3600
         files.clean_cache(self.cache, None, later)
         self.assertTrue(old.is_dir())
         files.clean_cache(self.cache, [saved / "data"], later)
-        self.assertTrue(saved.is_dir() and keep.is_dir())
+        self.assertTrue(saved.is_dir() and keep.is_dir() and unrelated.is_dir())
         self.assertFalse(old.exists())
         files.clean_cache(self.cache, [], later)
         self.assertFalse(saved.exists())
+        self.assertTrue(keep.is_dir() and unrelated.is_dir())
+
+    def test_storage_reserve_tracks_space_without_a_per_file_limit(self):
+        available = types.SimpleNamespace(free=files.DISK_RESERVE + 3)
+        with patch.object(files.shutil, "disk_usage", return_value=available), patch.object(files, "SPACE_CHECK_BYTES", 1):
+            item = self.incoming(["data"], 1, 3)
+            item.entry({"kind": "file", "path": "data", "size": 3})
+            available.free -= 1
+            with self.assertRaisesRegex(files.TransferError, "256 MiB"):
+                item.chunk(b"x")
+            self.assertEqual(item.received, 0)
+            item.discard()
+            large = 10 * 1024**3
+            available.free = files.DISK_RESERVE + large
+            self.assertEqual(self.incoming(["large"], 1, large).expected_bytes, large)
+
+    @unittest.skipUnless(os.name == "nt", "Windows local volume classification")
+    def test_cache_rejects_nonlocal_storage_before_creating_it(self):
+        import win_io
+        with patch.object(win_io, "is_local_drive", return_value=False):
+            with self.assertRaisesRegex(files.TransferError, "local drive"):
+                self.incoming(["item"], 1, 0)
+        self.assertFalse(self.cache.exists())
 
     def test_native_drop_copy_marker_and_text_suppression_without_system_clipboard(self):
         import ctypes
@@ -180,6 +208,8 @@ class FilesystemTests(unittest.TestCase):
         native.clip_sequence.return_value = 8
         native.clip_open.return_value = True
         native.clip_available.side_effect = lambda fmt: fmt in (13, 15, 102)
+        self.assertEqual(clipboard.file_selection(0, True), (0, None, False))
+        native.clip_open.assert_not_called()
         self.assertIsNone(clipboard.poll())
         self.assertEqual(clipboard.file_selection(7), (8, None, True))
         native.clip_get.assert_not_called()
@@ -323,6 +353,159 @@ class ChannelTests(unittest.IsolatedAsyncioTestCase):
         self.clip.local(tree, another)  # A clipboard manager removed the format marker.
         with self.assertRaises(TimeoutError):
             await asyncio.wait_for(data.read(1), .3)
+
+    async def test_unknown_baseline_never_enumerates_existing_paths(self):
+        before = self.root / "Before"
+        before.touch()
+        self.clip.paths, self.clip.number = [before], 0
+        _, _, ready = await self.start()
+        with patch.object(self.clip, "current_file_paths", side_effect=AssertionError("attach read clipboard")) as peek:
+            data, channel, _ = await self.auxiliary(ready["file_session"])
+            self.clip.number = 1  # Existing contents become visible; no user copy took place.
+            await self.wait_for(lambda: self.server.files.sequence == 1)
+            with self.assertRaises(TimeoutError):
+                await asyncio.wait_for(data.read(1), .3)
+            self.assertEqual(self.clip.file_reads, 0)
+            self.assertFalse(self.cache.exists())
+            after = self.root / "After"
+            after.touch()
+            self.clip.local(after)
+            self.assertEqual((await self.message(data))["roots"], ["After"])
+            peek.assert_not_called()
+
+    async def test_cleanup_starts_only_after_change_and_keeps_marked_publication(self):
+        saved, old = [self.cache / ("ready-" + str(uuid.uuid4())) for _ in range(2)]
+        past = time.time() - 8 * 24 * 3600
+        for item in (saved, old):
+            item.mkdir(parents=True)
+            (item / "part").touch()
+            os.utime(item, (past, past))
+        _, _, ready = await self.start()
+        data, _, _ = await self.auxiliary(ready["file_session"])
+        with self.assertRaises(TimeoutError):
+            await asyncio.wait_for(data.read(1), .25)
+        self.assertEqual(self.clip.file_reads, 0)
+        self.assertTrue(old.exists())
+        self.assertTrue(self.clip.put_files([saved / "part"], self.clip.sequence()))
+        await self.wait_for(lambda: not old.exists())
+        self.assertTrue(saved.is_dir())
+        with self.assertRaises(TimeoutError):
+            await asyncio.wait_for(data.read(1), .25)
+
+    async def test_remote_publication_drops_old_retry_on_reconnect(self):
+        _, _, ready = await self.start()
+        data, channel, _ = await self.auxiliary(ready["file_session"])
+        local = self.root / "Local"
+        local.touch()
+        self.clip.local(local)
+        first = await self.message(data)
+        self.assertEqual(first["roots"], ["Local"])
+        while (await self.message(data))["op"] != "complete":
+            pass
+        # A pending outgoing receipt crosses a newer incoming clipboard publication.
+        latest = offer(["Newer"], 1, 0)
+        await channel.json(latest)
+        await channel.json({"op": "entry", "kind": "dir", "path": "Newer"})
+        await channel.json({"op": "complete", "id": latest["id"]})
+        self.assertTrue((await self.message(data))["ok"])
+        session = self.server.files
+        await self.wait_for(lambda: session.pending is None and session.sequence == self.clip.sequence())
+        self.assertTrue(session.link.offer_in_flight)  # Still waiting for the outgoing receipt.
+        channel.writer.close()
+        await self.wait_for(lambda: session.link is None)
+        data, _, _ = await self.auxiliary(ready["file_session"])
+        with self.assertRaises(TimeoutError):
+            await asyncio.wait_for(data.read(1), .25)
+
+    async def test_crossed_publication_preserves_outgoing_payload(self):
+        _, _, ready = await self.start()
+        data, channel, _ = await self.auxiliary(ready["file_session"])
+        local = self.root / "Local.bin"
+        payload = bytes(range(256)) * 1025
+        local.write_bytes(payload)
+        open_file = files.open_source
+        resume_payload = threading.Event()
+        def held_open(entry):
+            if not resume_payload.wait(5):
+                raise TimeoutError("test gate")
+            return open_file(entry)
+        with patch("file_channel.open_source", side_effect=held_open):
+            self.clip.local(local)
+            out = await self.message(data)
+            self.assertEqual(out["roots"], ["Local.bin"])
+            try:
+                incoming = offer(["Remote"], 1, 0)
+                await channel.json(incoming)
+                await channel.json({"op":"entry", "kind":"dir", "path":"Remote"})
+                await channel.json({"op":"complete", "id":incoming["id"]})
+                self.assertTrue((await self.message(data))["ok"])
+                s = self.server.files
+                await self.wait_for(lambda: s.sequence == self.clip.sequence() and s.pending is None)
+                self.assertTrue(s.link.offer_in_flight)
+            finally:
+                resume_payload.set()
+            self.assertEqual((await self.message(data))["op"], "entry")
+            copied = bytearray()
+            while len(copied) < len(payload):
+                kind, block = await asyncio.wait_for(transport.read_frame(data, files=True), 3)
+                self.assertEqual(kind, b"F")
+                copied.extend(block)
+            self.assertEqual(bytes(copied), payload)
+            self.assertEqual(await self.message(data), {"op":"file_end", "sha256":hashlib.sha256(payload).hexdigest()})
+            self.assertEqual(await self.message(data), {"op":"complete", "id":out["id"]})
+            await channel.json({"op":"receipt", "id":out["id"], "ok":True})
+            await self.wait_for(lambda: s.link.sender is None)
+            self.assertEqual([p.name for p in self.clip.current_file_paths()], ["Remote"])
+
+    async def test_remote_change_during_local_preparation_never_sends_stale_offer(self):
+        _, _, ready = await self.start()
+        data, channel, _ = await self.auxiliary(ready["file_session"])
+        local = self.root / "Local"
+        local.touch()
+        preparing, resume = threading.Event(), threading.Event()
+        def held_selection(*args):
+            preparing.set()
+            if not resume.wait(5):
+                raise TimeoutError("test gate")
+            return files.inspect_selection(*args)
+        with patch("file_channel.inspect_selection", side_effect=held_selection):
+            self.clip.local(local)
+            try:
+                self.assertTrue(await asyncio.to_thread(preparing.wait, 3))
+                incoming = offer(["Remote"], 1, 0)
+                await channel.json(incoming)
+                await channel.json({"op":"entry", "kind":"dir", "path":"Remote"})
+                await channel.json({"op":"complete", "id":incoming["id"]})
+                self.assertTrue((await self.message(data))["ok"])
+            finally:
+                resume.set()
+            s = self.server.files
+            await self.wait_for(lambda: s.pending is None and s.link.sender is None)
+            with self.assertRaises(TimeoutError):
+                await asyncio.wait_for(data.read(1), .25)
+
+    async def test_new_user_copy_supersedes_older_outgoing_selection(self):
+        _, _, ready = await self.start()
+        data, channel, _ = await self.auxiliary(ready["file_session"])
+        old, latest = [self.root / name for name in ("Old", "Latest")]
+        old.touch()
+        latest.touch()
+        self.clip.local(old)
+        first = await self.message(data)
+        self.assertEqual(first["roots"], ["Old"])
+        while (await self.message(data))["op"] != "complete":
+            pass
+        # New user intent wins even while the first offer awaits its own receipt.
+        self.clip.local(latest)
+        later = await self.message(data)
+        self.assertEqual(later["roots"], ["Latest"])
+        self.assertNotEqual(later["id"], first["id"])
+        await channel.json({"op":"receipt", "id":first["id"], "ok":True})
+        while (await self.message(data))["op"] != "complete":
+            pass
+        await channel.json({"op":"receipt", "id":later["id"], "ok":True})
+        await self.wait_for(lambda: self.server.files.pending is None)
+        self.assertEqual(self.clip.current_file_paths(), [latest])
 
     async def test_abort_disconnection_and_newer_clipboard(self):
         _, _, ready = await self.start()

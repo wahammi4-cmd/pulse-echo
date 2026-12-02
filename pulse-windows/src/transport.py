@@ -42,13 +42,16 @@ class Channel:
         self.writer = writer
         self.lock = asyncio.Lock()
 
-    async def send(self, kind, payload):
+    async def send(self, kind, payload, *, before_write=None):
         async with self.lock:
+            if before_write is not None:
+                before_write()
             self.writer.write(HEADER.pack(kind, len(payload)) + payload)
             await asyncio.wait_for(self.writer.drain(), timeout=6)
 
-    async def json(self, payload):
-        await self.send(b"J", json.dumps(payload, ensure_ascii=False, separators=(",", ":")).encode())
+    async def json(self, payload, *, before_write=None):
+        await self.send(b"J", json.dumps(payload, ensure_ascii=False, separators=(",", ":")).encode(),
+                        before_write=before_write)
 
 
 class Server:

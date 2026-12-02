@@ -15,6 +15,9 @@ from pathlib import Path
 BLOCK = 65536
 MAX_ENTRIES = 100_000
 MAX_BYTES = (1 << 53) - 1
+DISK_RESERVE = 256 * 1024 * 1024
+SPACE_CHECK_BYTES = 16 * 1024 * 1024
+MANAGED_FOLDER = re.compile(r"(?:incoming|ready)-[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}")
 INVALID = frozenset('<>:"/\\|?*')
 DEVICE = re.compile(r"^(?:CON|PRN|AUX|NUL|CONIN\$|CONOUT\$|CLOCK\$|(?:COM|LPT)[1-9¹²³])$", re.I)
 
@@ -187,8 +190,12 @@ def open_source(entry):
 
 def private_cache(path):
     path = Path(path)
-    if not path.is_absolute():
+    if not path.is_absolute() or ".." in path.parts:
         raise TransferError("The file clipboard cache is unavailable.")
+    if os.name == "nt":
+        from win_io import is_local_drive
+        if not is_local_drive(path):
+            raise TransferError("The file clipboard cache must be on a local drive.")
     for directory in [*reversed(path.parents), path]:
         try:
             real_parent(directory)
@@ -200,6 +207,11 @@ def private_cache(path):
     return path
 
 
+def require_space(cache, remaining):
+    if shutil.disk_usage(cache).free - remaining < DISK_RESERVE:
+        raise TransferError("Not enough disk space to receive this selection and keep 256 MiB free.")
+
+
 class Incoming:
     def __init__(self, offer, cache, sequence):
         self.id = transfer_id(offer.get("id"))
@@ -209,18 +221,20 @@ class Incoming:
         self.expected_bytes = integer(offer.get("bytes"), 0, MAX_BYTES)
         self.sequence = sequence
         self.cache = private_cache(cache)
-        if shutil.disk_usage(self.cache).free < self.expected_bytes:
-            raise TransferError("There is not enough space for the file selection.")
+        require_space(self.cache, self.expected_bytes)
         self.folder = self.cache / ("incoming-" + str(uuid.uuid4()))
         os.mkdir(native(self.folder), 0o700)
         self.seen, self.roots_seen = {}, set()
         self.declared = self.received = 0
+        self.next_space_check = SPACE_CHECK_BYTES
         self.stream = self.digest = None
         self.remaining = 0
 
     def entry(self, msg):
         if self.stream is not None or len(self.seen) >= self.expected_entries:
             raise TransferError("Unexpected file entry.")
+        if self.seen and len(self.seen) % 256 == 0:
+            require_space(self.cache, self.expected_bytes - self.received)
         parts = wire_path(msg.get("path"))
         kind = msg.get("kind")
         if kind not in ("dir", "file") or parts[0] not in self.root_names:
@@ -251,6 +265,9 @@ class Incoming:
     def chunk(self, data):
         if self.stream is None or not 0 < len(data) <= min(BLOCK, self.remaining):
             raise TransferError("Unexpected file content or size.")
+        if self.received + len(data) >= self.next_space_check:
+            require_space(self.cache, self.expected_bytes - self.received)
+            self.next_space_check += SPACE_CHECK_BYTES
         if self.stream.write(data) != len(data):
             raise OSError("Incomplete write.")
         self.digest.update(data)
@@ -271,6 +288,7 @@ class Incoming:
                 or self.declared != self.received or len(self.seen) != self.expected_entries
                 or self.roots_seen != self.root_names):
             raise TransferError("The file selection is incomplete.")
+        require_space(self.cache, 0)
         ready = self.cache / ("ready-" + str(uuid.uuid4()))
         os.rename(native(self.folder), native(ready))
         self.folder = ready
@@ -293,17 +311,19 @@ class Incoming:
 
 def clean_cache(cache, current_paths, now=None):
     """Keep published items for seven days and for as long as the clipboard refers to them."""
+    if current_paths is None:
+        return
     cache = private_cache(cache)
     now = time.time() if now is None else now
-    protected = None if current_paths is None else [Path(p) for p in current_paths]
+    protected = [Path(p) for p in current_paths]
     for item in cache.iterdir():
-        if not item.name.startswith(("incoming-", "ready-")):
+        if not MANAGED_FOLDER.fullmatch(item.name):
             continue
         try:
             info = item.lstat()
             if actual_type(info) != "dir" or now - info.st_mtime < 7*24*3600:
                 continue
-            if protected is None or any(p == item or item in p.parents for p in protected):
+            if any(p == item or item in p.parents for p in protected):
                 continue
             shutil.rmtree(native(item))
         except (TransferError, OSError):

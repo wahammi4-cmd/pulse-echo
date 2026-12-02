@@ -245,29 +245,21 @@ class Clipboard:
             paths.append(buf.value)
         return paths
 
-    def file_selection(self, previous):
+    def file_selection(self, previous, read_marked_paths=False):
         with self.mutex:
             sequence = clip_sequence()
-            if not sequence or sequence == previous or not clip_open(None):
+            if not previous or not sequence or sequence == previous or not clip_open(None):
                 return previous, None, False
             try:
-                self._file_formats()
                 sequence = clip_sequence()
+                if not sequence or sequence == previous:
+                    return previous, None, False
+                self._file_formats()
                 if not clip_available(CF_HDROP):
                     return sequence, None, False
                 if clip_available(self.file_marker):
-                    return sequence, None, True
+                    return sequence, self._drop_paths() if read_marked_paths else None, True
                 return sequence, self._drop_paths(), False
-            finally:
-                clip_close()
-
-    def current_file_paths(self):
-        """None means the clipboard is busy. Keep all cached publications in that case."""
-        with self.mutex:
-            if not clip_open(None):
-                return None
-            try:
-                return self._drop_paths() if clip_available(CF_HDROP) else ()
             finally:
                 clip_close()
 

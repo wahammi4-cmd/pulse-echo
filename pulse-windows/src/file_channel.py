@@ -41,6 +41,7 @@ class FileSession:
         self.clipboard, self.cache, self.status = clipboard, cache, status
         self.sequence = clipboard.sequence()
         self.pending = None
+        self.cache_cleaned = False
         self.closed = False
         self.link = None
 
@@ -82,6 +83,7 @@ class FileLink:
         self.disabled = threading.Event()
         self.stopping = False
         self.sender = self.sender_stop = self.out_id = self.reply = None
+        self.offer_in_flight = False
         self.in_id = self.incoming = None
 
     def status(self, message):
@@ -112,28 +114,42 @@ class FileLink:
 
     async def watch(self):
         s = self.session
-        try:
-            paths = await disk(s.clipboard.current_file_paths)
-            await disk(clean_cache, s.cache, paths)
-        except (ValueError, OSError):
-            pass  # A busy clipboard or an unavailable cache does not block outgoing local copies.
         while True:
+            if not s.sequence:
+                # A zero Windows sequence is unavailable. The first real generation is the
+                # baseline, never authorisation to read the pre-existing clipboard.
+                s.sequence = s.clipboard.sequence()
+                await asyncio.sleep(.12)
+                continue
             try:
-                sequence, paths, remote = await disk(s.clipboard.file_selection, s.sequence)
+                sequence, paths, remote = await disk(s.clipboard.file_selection, s.sequence, not s.cache_cleaned)
+                observed = True
             except (ValueError, OSError):
                 sequence, paths, remote = s.clipboard.sequence(), None, False
+                observed = False
                 self.status("The local file selection is unavailable.")
-            if sequence != s.sequence:
+            if sequence and sequence != s.sequence:
                 s.sequence = sequence
+                s.pending = None
                 if paths and any(Path(path).is_relative_to(s.cache) for path in paths):
                     remote = True  # Clipboard managers may strip the native publication marker.
-                if not remote:
+                if not remote or not self.offer_in_flight:
                     await self.stop_sender()
-                    s.pending = (sequence, paths) if paths else None
+                if paths and not remote:
+                    s.pending = (sequence, paths)
+                if observed and not s.cache_cleaned:
+                    try:
+                        protected = list(paths or ())
+                        if self.incoming is not None and self.incoming.folder is not None:
+                            protected.append(self.incoming.folder)
+                        await disk(clean_cache, s.cache, protected)
+                        s.cache_cleaned = True
+                    except (ValueError, OSError):
+                        pass  # Retry maintenance on another clipboard change.
             if self.sender is not None and self.sender.done():
                 self.sender.result()
                 self.sender = self.sender_stop = None
-            if s.pending is not None and self.sender is None:
+            if s.pending is not None and self.sender is None and s.clipboard.sequence() == s.pending[0]:
                 self.sender_stop = threading.Event()
                 self.sender = asyncio.create_task(self.send_selection(s.pending, self.sender_stop))
             await asyncio.sleep(.12)
@@ -142,9 +158,14 @@ class FileLink:
         identifier = str(uuid.uuid4())
         reply = asyncio.get_running_loop().create_future()
         self.out_id, self.reply = identifier, reply
-        offered = False
         complete = False
         settled = False
+
+        def begin_offer():
+            # Called with the writer lock held, immediately before handing the offer to TLS.
+            if self.session.pending is not pending or self.session.clipboard.sequence() != pending[0]:
+                raise TransferError("A newer clipboard selection replaced this copy.")
+            self.offer_in_flight = True
 
         def check_reply():
             if reply.done():
@@ -152,11 +173,11 @@ class FileLink:
 
         try:
             roots, entries, total = await disk(inspect_selection, pending[1], stop)
+            check_reply()
             offer = {"op": "offer", "id": identifier, "roots": roots, "bytes": total, "entries": len(entries)}
             if len(json.dumps(offer, ensure_ascii=False, separators=(",", ":")).encode()) > 1024*1024:
                 raise TransferError("The selected root names exceed the 1 MiB file offer limit.")
-            offered = True
-            await self.channel.json(offer)
+            await self.channel.json(offer, before_write=begin_offer)
             self.status(f"Copying {len(entries):,} file clipboard entries to Echo…")
             for entry in entries:
                 check_reply()
@@ -172,6 +193,7 @@ class FileLink:
                     while remaining:
                         check_reply()
                         data = await disk(stream.read, min(BLOCK, remaining))
+                        check_reply()
                         if not data:
                             raise TransferError("A selected file changed during the copy.")
                         digest.update(data)
@@ -198,12 +220,13 @@ class FileLink:
             settled = True
             self.status(public_error(exc))
         finally:
-            if offered and not complete and not self.stopping and not self.session.closed:
+            if self.offer_in_flight and not complete and not self.stopping and not self.session.closed:
                 with contextlib.suppress(OSError, ValueError, TimeoutError):
                     await self.channel.json({"op": "abort", "id": identifier, "message": "File copy ended."})
             if settled and self.session.pending is pending:
                 self.session.pending = None
             self.out_id = self.reply = None
+            self.offer_in_flight = False
 
     async def discard(self):
         incoming, self.incoming = self.incoming, None
@@ -257,6 +280,11 @@ class FileLink:
                 else:
                     await disk(self.incoming.publish, self.in_id, self.session.clipboard,
                                lambda: not self.disabled.is_set())
+                    # The two active directions are independent. Supersede the previous local
+                    # retry without erasing a newer local copy made just after publication.
+                    pending = self.session.pending
+                    if pending is not None and pending[0] == self.incoming.sequence:
+                        self.session.pending = None
                     self.incoming = None
                     await self.channel.json({"op": "receipt", "id": self.in_id, "ok": True})
                     self.in_id = None
