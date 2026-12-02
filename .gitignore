@@ -6,8 +6,13 @@ __pycache__/
 **/build/
 *.app/
 host.json
+paired.json
+ultima-sesion.csv
 *.pem
 *.pfx
+*.p12
 *.key
 *.log
 .env
+.env.*
+!.env.example

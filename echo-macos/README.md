@@ -33,3 +33,5 @@ To build into a different directory without launching the app, supply a destinat
 ```sh
 /bin/bash ./Instalar-Echo.command --solo-compilar "$TMPDIR/Echo.app"
 ```
+
+From the same directory, run `/bin/bash tests/test-video-color.sh` to check the Metal color conversion with generated BT.601 and BT.709 samples. The test runs locally without connecting to a PC.
